@@ -156,6 +156,32 @@ fn legacy_initialize_and_tools_list() {
 }
 
 #[test]
+fn invalid_if_match_is_tool_execution_error() {
+    let mut p = McpProcess::spawn();
+    p.send(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "nc_write",
+            "arguments": {"path": "a.txt", "content": "x", "if_match": ""},
+            "_meta": modern_meta()
+        }
+    }));
+    let response = p.recv_id(1);
+    assert!(
+        response.get("error").is_none(),
+        "unexpected protocol error: {response}"
+    );
+    let result = &response["result"];
+    assert_eq!(result["isError"], true);
+    let text = result["content"][0]["text"].as_str().expect("text content");
+    assert!(text.contains("if_match"), "unexpected message: {text}");
+    assert!(!text.contains("test-secret-password-9f3a"));
+    assert!(!text.contains("127.0.0.1"));
+}
+
+#[test]
 fn invalid_path_is_tool_execution_error() {
     let mut p = McpProcess::spawn();
     p.send(json!({

@@ -15,18 +15,26 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 pub const READ_MAX_BYTES: usize = 5 * 1024 * 1024;
 pub const WRITE_MAX_BYTES: usize = 50 * 1024 * 1024;
+pub const PROPFIND_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getcontenttype/><d:getetag/><d:getlastmodified/></d:prop></d:propfind>"#;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Entry {
+    /// Display name of the entry (last path segment).
     pub name: String,
+    /// Path relative to the configured Nextcloud root.
     pub path: String,
+    /// True when the entry is a folder.
     pub is_dir: bool,
+    /// Size in bytes when reported by Nextcloud (usually absent for folders).
     pub size: Option<u64>,
+    /// MIME type reported by Nextcloud, if any.
     pub content_type: Option<String>,
+    /// ETag of the entry; pass to nc_write as if_match for safe overwrite.
     pub etag: Option<String>,
+    /// Last modification timestamp string reported by Nextcloud, if any.
     pub last_modified: Option<String>,
 }
 
@@ -53,13 +61,32 @@ pub fn encode_read_content(bytes: &[u8]) -> (String, &'static str) {
     }
 }
 
+fn is_base64_content_type(content_type: Option<&str>) -> bool {
+    content_type
+        .map(|ct| ct.to_ascii_lowercase().contains(";base64"))
+        .unwrap_or(false)
+}
+
+pub fn check_write_content_len(
+    content_len: usize,
+    content_type: Option<&str>,
+) -> anyhow::Result<()> {
+    let max = if is_base64_content_type(content_type) {
+        (WRITE_MAX_BYTES / 3) * 4 + 4
+    } else {
+        WRITE_MAX_BYTES
+    };
+    if content_len > max {
+        bail!("content exceeds the 50 MiB write limit");
+    }
+    Ok(())
+}
+
 pub fn decode_write_content(
     content: &str,
     content_type: Option<&str>,
 ) -> anyhow::Result<(Vec<u8>, Option<String>)> {
-    let is_base64 = content_type
-        .map(|ct| ct.to_ascii_lowercase().contains(";base64"))
-        .unwrap_or(false);
+    let is_base64 = is_base64_content_type(content_type);
     if !is_base64 {
         return Ok((
             content.as_bytes().to_vec(),
@@ -333,9 +360,16 @@ impl WebDavClient {
             .await
             .map_err(net_error)?;
         if response.status() != StatusCode::MULTI_STATUS {
-            return Err(status_error(response.status()));
+            return Err(status_error(response.status(), Op::Generic));
         }
-        let body = response.text().await.map_err(net_error)?;
+        let mut response = response;
+        let bytes = read_body_limited(
+            &mut response,
+            PROPFIND_MAX_BYTES,
+            "folder listing exceeds the 8 MiB limit",
+        )
+        .await?;
+        let body = String::from_utf8(bytes).map_err(|_| anyhow!("invalid WebDAV XML response"))?;
         parse_multistatus(&body, &self.base_path, &self.root, &path)
     }
 
@@ -350,22 +384,16 @@ impl WebDavClient {
             .await
             .map_err(net_error)?;
         if !response.status().is_success() {
-            return Err(status_error(response.status()));
-        }
-        if let Some(len) = response.content_length()
-            && len > READ_MAX_BYTES as u64
-        {
-            bail!("file exceeds the 5 MiB read limit");
+            return Err(status_error(response.status(), Op::Generic));
         }
         let content_type = header_string(&response, CONTENT_TYPE);
         let etag = header_string(&response, ETAG);
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(net_error)? {
-            if bytes.len() + chunk.len() > READ_MAX_BYTES {
-                bail!("file exceeds the 5 MiB read limit");
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = read_body_limited(
+            &mut response,
+            READ_MAX_BYTES,
+            "file exceeds the 5 MiB read limit",
+        )
+        .await?;
         Ok(Downloaded {
             bytes,
             content_type,
@@ -398,7 +426,7 @@ impl WebDavClient {
         let response = request.body(bytes).send().await.map_err(net_error)?;
         let status = response.status();
         if !status.is_success() {
-            return Err(status_error(status));
+            return Err(status_error(status, Op::Write));
         }
         Ok(WriteResult {
             status: status.as_u16(),
@@ -420,7 +448,7 @@ impl WebDavClient {
             .await
             .map_err(net_error)?;
         if response.status() != StatusCode::CREATED {
-            return Err(status_error(response.status()));
+            return Err(status_error(response.status(), Op::Mkdir));
         }
         Ok(())
     }
@@ -437,10 +465,30 @@ impl WebDavClient {
             .map_err(net_error)?;
         let status = response.status();
         if !matches!(status.as_u16(), 200 | 204 | 207) {
-            return Err(status_error(status));
+            return Err(status_error(status, Op::Generic));
         }
         Ok(())
     }
+}
+
+async fn read_body_limited(
+    response: &mut reqwest::Response,
+    max: usize,
+    error_message: &str,
+) -> anyhow::Result<Vec<u8>> {
+    if let Some(len) = response.content_length()
+        && len > max as u64
+    {
+        bail!("{error_message}");
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(net_error)? {
+        if bytes.len() + chunk.len() > max {
+            bail!("{error_message}");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 fn header_string(
@@ -465,15 +513,32 @@ fn net_error(err: reqwest::Error) -> anyhow::Error {
     }
 }
 
-fn status_error(status: StatusCode) -> anyhow::Error {
+#[derive(Clone, Copy)]
+enum Op {
+    Generic,
+    Write,
+    Mkdir,
+}
+
+fn status_error(status: StatusCode, op: Op) -> anyhow::Error {
     match status.as_u16() {
         401 | 403 => anyhow!(
             "Nextcloud authentication or permission failed (HTTP {})",
             status.as_u16()
         ),
-        404 => anyhow!("file not found (HTTP 404)"),
-        412 => anyhow!("file already exists or etag changed (HTTP 412)"),
+        404 => anyhow!("file or folder not found (HTTP 404)"),
+        405 if matches!(op, Op::Mkdir) => {
+            anyhow!("folder already exists or operation not allowed (HTTP 405)")
+        }
+        409 if matches!(op, Op::Write) => {
+            anyhow!("parent folder does not exist or path conflicts (HTTP 409)")
+        }
+        409 if matches!(op, Op::Mkdir) => anyhow!("parent folder does not exist (HTTP 409)"),
+        412 => anyhow!(
+            "precondition failed (HTTP 412): file may already exist, be missing, or have a different etag"
+        ),
         423 => anyhow!("file is locked (HTTP 423)"),
+        507 => anyhow!("insufficient storage (HTTP 507)"),
         code => anyhow!("Nextcloud returned HTTP {code}"),
     }
 }
@@ -553,6 +618,27 @@ mod tests {
     }
 
     #[test]
+    fn entry_schema_has_field_descriptions() {
+        let schema = serde_json::to_value(schemars::schema_for!(Entry)).unwrap();
+        for field in [
+            "name",
+            "path",
+            "is_dir",
+            "size",
+            "content_type",
+            "etag",
+            "last_modified",
+        ] {
+            assert!(
+                schema["properties"][field]["description"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty()),
+                "missing schema description for {field}"
+            );
+        }
+    }
+
+    #[test]
     fn encodes_read_content_as_text_or_base64() {
         assert_eq!(encode_read_content(b"hello"), ("hello".into(), "text"));
         let invalid = [0xff, 0xfe];
@@ -572,6 +658,22 @@ mod tests {
             (b"hello".to_vec(), Some("text/plain".into()))
         );
         assert!(decode_write_content("not base64!", Some("text/plain;base64")).is_err());
+    }
+
+    #[test]
+    fn checks_encoded_write_size_before_decode() {
+        assert!(check_write_content_len(WRITE_MAX_BYTES, None).is_ok());
+        assert!(
+            check_write_content_len(WRITE_MAX_BYTES + 1, None)
+                .unwrap_err()
+                .to_string()
+                .contains("50 MiB")
+        );
+        let max_b64 = (WRITE_MAX_BYTES / 3) * 4 + 4;
+        assert!(check_write_content_len(max_b64, Some("application/octet-stream;base64")).is_ok());
+        assert!(
+            check_write_content_len(max_b64 + 1, Some("application/octet-stream;base64")).is_err()
+        );
     }
 
     #[test]

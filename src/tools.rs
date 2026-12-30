@@ -1,5 +1,7 @@
 use crate::path::normalize_tool_path;
-use crate::webdav::{Entry, WebDavClient, decode_write_content, encode_read_content};
+use crate::webdav::{
+    Entry, WebDavClient, check_write_content_len, decode_write_content, encode_read_content,
+};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{Json, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
@@ -176,6 +178,10 @@ impl NextcloudMcp {
     ) -> Result<Json<WriteOutput>, String> {
         let path =
             normalize_tool_path(&params.path, false).map_err(|e| format!("invalid path: {e}"))?;
+        validate_if_match(params.if_match.as_deref())?;
+        validate_content_type(params.content_type.as_deref())?;
+        check_write_content_len(params.content.len(), params.content_type.as_deref())
+            .map_err(|e| e.to_string())?;
         let (bytes, content_type) =
             decode_write_content(&params.content, params.content_type.as_deref())
                 .map_err(|e| e.to_string())?;
@@ -244,7 +250,68 @@ impl NextcloudMcp {
 
 #[tool_handler(
     name = "nextcloud-mcp",
-    version = "0.1.0",
+    version = "1.0.0",
     instructions = "Use nc_list to inspect folders, nc_read to fetch a file with its etag, nc_write to create or safely overwrite files, nc_mkdir to create folders, and nc_delete to remove files. Paths are relative to the configured Nextcloud root; prefer safe etag-based overwrites over if_match=\"*\"."
 )]
 impl ServerHandler for NextcloudMcp {}
+
+fn validate_if_match(if_match: Option<&str>) -> Result<(), String> {
+    let Some(value) = if_match else {
+        return Ok(());
+    };
+    if value.trim().is_empty() {
+        return Err("if_match must be an ETag or \"*\"; omit it to create a new file".into());
+    }
+    if value.chars().any(char::is_control) {
+        return Err("if_match must not contain control characters or newlines".into());
+    }
+    if value.trim() != value {
+        return Err("if_match must not have leading or trailing whitespace".into());
+    }
+    if reqwest::header::HeaderValue::from_str(value).is_err() {
+        return Err("if_match contains characters not allowed in an HTTP header".into());
+    }
+    Ok(())
+}
+
+fn validate_content_type(content_type: Option<&str>) -> Result<(), String> {
+    let Some(value) = content_type else {
+        return Ok(());
+    };
+    if value.trim().is_empty() {
+        return Err("content_type must not be empty".into());
+    }
+    if value.chars().any(char::is_control) {
+        return Err("content_type must not contain control characters or newlines".into());
+    }
+    if reqwest::header::HeaderValue::from_str(value).is_err() {
+        return Err("content_type contains characters not allowed in an HTTP header".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_if_match_and_content_type() {
+        assert!(validate_if_match(None).is_ok());
+        assert!(validate_if_match(Some("\"abc\"")).is_ok());
+        assert!(validate_if_match(Some("*")).is_ok());
+        let empty = validate_if_match(Some("")).unwrap_err();
+        assert!(empty.contains("if_match"), "unexpected message: {empty}");
+        assert!(validate_if_match(Some("   ")).is_err());
+        let control = validate_if_match(Some("\"a\"\r\nX: y")).unwrap_err();
+        assert!(control.contains("control"), "unexpected message: {control}");
+        assert!(validate_if_match(Some(" \"abc\"")).is_err());
+        assert!(validate_if_match(Some("\"é\"")).is_err());
+
+        assert!(validate_content_type(None).is_ok());
+        assert!(validate_content_type(Some("text/plain;base64")).is_ok());
+        let control = validate_content_type(Some("text/plain\r\nX: y")).unwrap_err();
+        assert!(control.contains("control"), "unexpected message: {control}");
+        assert!(validate_content_type(Some("text/é")).is_err());
+        assert!(validate_content_type(Some("")).is_err());
+    }
+}

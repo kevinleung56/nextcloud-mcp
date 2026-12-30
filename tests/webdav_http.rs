@@ -1,5 +1,7 @@
 use nextcloud_mcp::config::Config;
-use nextcloud_mcp::webdav::{READ_MAX_BYTES, WebDavClient, encode_read_content};
+use nextcloud_mcp::webdav::{
+    PROPFIND_MAX_BYTES, READ_MAX_BYTES, WebDavClient, encode_read_content,
+};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -239,12 +241,38 @@ async fn forced_overwrite_sends_if_match_star() {
         .await
         .unwrap_err()
         .to_string();
+    assert!(
+        err.contains("precondition failed"),
+        "unexpected error: {err}"
+    );
     assert!(err.contains("412"), "unexpected error: {err}");
     let requests = seen.lock().unwrap();
     assert_eq!(
         requests[0].headers.get("if-match").map(String::as_str),
         Some("*")
     );
+}
+
+#[tokio::test]
+async fn mkdir_existing_maps_to_actionable_error() {
+    let server = MockServer::start(|_| Response::new(405));
+    let client = WebDavClient::new(&config(server.url())).unwrap();
+    let err = client.mkdir("sub").await.unwrap_err().to_string();
+    assert!(err.contains("already exists"), "unexpected error: {err}");
+    assert!(err.contains("405"), "unexpected error: {err}");
+}
+
+#[tokio::test]
+async fn write_conflict_maps_to_parent_hint() {
+    let server = MockServer::start(|_| Response::new(409));
+    let client = WebDavClient::new(&config(server.url())).unwrap();
+    let err = client
+        .write("missing/a.txt", b"x".to_vec(), None, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("parent folder"), "unexpected error: {err}");
+    assert!(err.contains("409"), "unexpected error: {err}");
 }
 
 #[tokio::test]
@@ -278,6 +306,19 @@ async fn read_rejects_oversized_stream_without_content_length() {
     let client = WebDavClient::new(&config(server.url())).unwrap();
     let err = client.read("big.bin").await.unwrap_err().to_string();
     assert!(err.contains("5 MiB"), "unexpected error: {err}");
+}
+
+#[tokio::test]
+async fn list_rejects_oversized_propfind_body() {
+    let server = MockServer::start(|_| {
+        Response::new(207)
+            .no_auto_length()
+            .body(vec![b' '; PROPFIND_MAX_BYTES + 1])
+    });
+    let client = WebDavClient::new(&config(server.url())).unwrap();
+    let err = client.list("").await.unwrap_err().to_string();
+    assert!(err.contains("listing exceeds"), "unexpected error: {err}");
+    assert!(err.contains("8 MiB"), "unexpected error: {err}");
 }
 
 #[tokio::test]

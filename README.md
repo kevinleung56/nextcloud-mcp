@@ -8,7 +8,7 @@ delete files in a Nextcloud account using WebDAV and a Nextcloud app password.
 - MCP `2026-07-28` (`server/discover`, per-request `_meta`, structured output)
   and legacy `initialize` clients, via rmcp 3.17.1.
 - Five Files-only tools with fail-closed writes, size caps, timeouts, and
-  path validation.
+  path validation. Version 1.0.0.
 - MIT licensed.
 
 ## Install
@@ -51,14 +51,16 @@ messages, never as credential-bearing or URL-bearing errors.
 
 | Tool | Annotations | Behavior |
 | --- | --- | --- |
-| `nc_list` | readOnly, idempotent, openWorld | PROPFIND depth 1. Lists entries directly in a folder, sorted by path, excluding the folder itself. Returns name, path, is_dir, size, content_type, etag, last_modified. |
+| `nc_list` | readOnly, idempotent, openWorld | PROPFIND depth 1. Lists entries directly in a folder, sorted by path, excluding the folder itself. Returned paths are relative to `NEXTCLOUD_ROOT`. Response capped at 8 MiB. Returns name, path, is_dir, size, content_type, etag, last_modified. |
 | `nc_read` | readOnly, idempotent, openWorld | GET a file. UTF-8 without NUL → `encoding: "text"`; otherwise base64 (`encoding: "base64"`). Refuses files > 5 MiB. Returns etag for safe overwrites. |
 | `nc_write` | destructive, non-idempotent, openWorld | PUT a file (≤ 50 MiB). `if_match` omitted → create-only (`If-None-Match: *`); pass an etag for safe overwrite (`If-Match`); pass `"*"` to force overwrite an existing file. `content_type` containing `;base64` decodes base64 content and strips the suffix. |
 | `nc_mkdir` | non-destructive, non-idempotent, openWorld | MKCOL a folder. Fails if it already exists. |
 | `nc_delete` | destructive, non-idempotent, openWorld | DELETE a file or folder. Uses Nextcloud's trash bin when enabled. |
 
 Transport limits: HTTP connect timeout 10 s, request timeout 60 s, redirects
-disabled, at most 4 concurrent Nextcloud requests.
+disabled, at most 4 concurrent Nextcloud requests, PROPFIND response body cap
+8 MiB. `if_match` and `content_type` are validated before sending (no empty or
+control-character values).
 
 ## OpenCode configuration
 
@@ -126,4 +128,4 @@ cargo test --test live_nextcloud -- --ignored --nocapture
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE). Changes are recorded in [CHANGELOG.md](CHANGELOG.md).
