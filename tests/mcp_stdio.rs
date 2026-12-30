@@ -14,7 +14,7 @@ impl McpProcess {
         let mut child = Command::new(env!("CARGO_BIN_EXE_nextcloud-mcp"))
             .env("NEXTCLOUD_HOST", "http://127.0.0.1:9")
             .env("NEXTCLOUD_USER", "test")
-            .env("NEXTCLOUD_PASSWORD", "x")
+            .env("NEXTCLOUD_PASSWORD", "test-secret-password-9f3a")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -107,6 +107,7 @@ fn modern_discover_and_tools_list() {
         vec!["nc_delete", "nc_list", "nc_mkdir", "nc_read", "nc_write"]
     );
     for tool in tools {
+        assert!(tool["title"].as_str().is_some_and(|s| !s.is_empty()));
         assert!(
             tool["annotations"]["title"]
                 .as_str()
@@ -177,5 +178,6 @@ fn invalid_path_is_tool_execution_error() {
     let text = result["content"][0]["text"].as_str().expect("text content");
     assert!(text.contains("invalid path"), "unexpected message: {text}");
     assert!(!text.contains("NEXTCLOUD_PASSWORD"));
+    assert!(!text.contains("test-secret-password-9f3a"));
     assert!(!text.contains("127.0.0.1"));
 }

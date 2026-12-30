@@ -161,14 +161,23 @@ fn finish_entry(
     let Some(rest) = decoded.strip_prefix(base_path) else {
         return;
     };
-    let path = rest.trim_end_matches('/').to_string();
-    if path.is_empty() {
+    let account_path = rest.trim_end_matches('/').to_string();
+    if account_path.is_empty() {
         return;
     }
-    if !root.is_empty() && path != root && !path.starts_with(&format!("{root}/")) {
+    if !root.is_empty() && account_path != root && !account_path.starts_with(&format!("{root}/")) {
         return;
     }
-    if path == requested_path {
+    let path = if root.is_empty() {
+        account_path
+    } else {
+        account_path
+            .strip_prefix(root)
+            .unwrap_or("")
+            .trim_start_matches('/')
+            .to_string()
+    };
+    if path.is_empty() || path == requested_path {
         return;
     }
     let name = path.rsplit('/').next().unwrap_or(&path).to_string();
@@ -268,10 +277,18 @@ pub struct WebDavClient {
 
 impl WebDavClient {
     pub fn new(config: &Config) -> anyhow::Result<Self> {
+        Self::with_timeouts(config, Duration::from_secs(10), Duration::from_secs(60))
+    }
+
+    pub fn with_timeouts(
+        config: &Config,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+    ) -> anyhow::Result<Self> {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(60))
+            .connect_timeout(connect_timeout)
+            .timeout(request_timeout)
             .build()
             .map_err(|_| anyhow!("failed to build HTTP client"))?;
         Ok(Self {
@@ -507,11 +524,10 @@ mod tests {
 </d:multistatus>"#;
 
     #[test]
-    fn parses_propfind_multistatus() {
-        let entries =
-            parse_multistatus(FIXTURE, "/remote.php/dav/files/alice/", "AI", "AI").unwrap();
+    fn parses_propfind_multistatus_relative_to_root() {
+        let entries = parse_multistatus(FIXTURE, "/remote.php/dav/files/alice/", "AI", "").unwrap();
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].path, "AI/My Doc.md");
+        assert_eq!(entries[0].path, "My Doc.md");
         assert_eq!(entries[0].name, "My Doc.md");
         assert!(!entries[0].is_dir);
         assert_eq!(entries[0].size, Some(12));
@@ -521,7 +537,7 @@ mod tests {
             entries[0].last_modified.as_deref(),
             Some("Wed, 30 Dec 2026 00:00:00 GMT")
         );
-        assert_eq!(entries[1].path, "AI/sub");
+        assert_eq!(entries[1].path, "sub");
         assert_eq!(entries[1].name, "sub");
         assert!(entries[1].is_dir);
 
@@ -530,9 +546,10 @@ mod tests {
   <d:response><d:href>/remote.php/dav/files/alice/AI/sub/child.txt</d:href><d:propstat><d:prop><d:getcontentlength>3</d:getcontentlength></d:prop></d:propstat></d:response>
 </d:multistatus>"#;
         let sub =
-            parse_multistatus(sub_fixture, "/remote.php/dav/files/alice/", "AI", "AI/sub").unwrap();
+            parse_multistatus(sub_fixture, "/remote.php/dav/files/alice/", "AI", "sub").unwrap();
         assert_eq!(sub.len(), 1);
-        assert_eq!(sub[0].path, "AI/sub/child.txt");
+        assert_eq!(sub[0].path, "sub/child.txt");
+        assert_eq!(sub[0].name, "child.txt");
     }
 
     #[test]

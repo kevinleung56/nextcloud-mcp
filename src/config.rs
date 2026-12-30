@@ -70,6 +70,9 @@ fn normalize_host(raw: &str) -> Result<String, String> {
     if rest.is_empty() {
         return Err("missing host".into());
     }
+    if rest.contains(['/', '@', '?', '#']) {
+        return Err("must be a bare host URL without path, userinfo, query, or fragment".into());
+    }
     if scheme == "http" && !is_loopback(rest) {
         return Err("http:// is only allowed for localhost, 127.0.0.1, or [::1]".into());
     }
@@ -142,6 +145,21 @@ mod tests {
         loopback[0] = ("NEXTCLOUD_HOST", "http://127.0.0.1:8080");
         assert!(cfg(&loopback).is_ok());
         for bad in ["http://cloud.example.com", "ftp://x", "https://bad host"] {
+            let mut pairs = valid();
+            pairs[0] = ("NEXTCLOUD_HOST", bad);
+            assert!(cfg(&pairs).is_err(), "expected reject for {bad}");
+        }
+    }
+
+    #[test]
+    fn rejects_host_with_path_userinfo_query_or_fragment() {
+        for bad in [
+            "https://example.com/nextcloud",
+            "http://localhost:80@evil.com",
+            "https://user@example.com",
+            "https://example.com?x=1",
+            "https://example.com#frag",
+        ] {
             let mut pairs = valid();
             pairs[0] = ("NEXTCLOUD_HOST", bad);
             assert!(cfg(&pairs).is_err(), "expected reject for {bad}");

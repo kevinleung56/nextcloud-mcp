@@ -1,5 +1,5 @@
 use nextcloud_mcp::config::Config;
-use nextcloud_mcp::webdav::WebDavClient;
+use nextcloud_mcp::webdav::{READ_MAX_BYTES, WebDavClient};
 
 #[tokio::test]
 #[ignore]
@@ -57,6 +57,22 @@ async fn run(client: &WebDavClient, folder: &str) -> anyhow::Result<()> {
         forced_missing.is_err(),
         "force overwrite must fail when file is missing"
     );
+
+    let big_path = format!("{folder}/big.txt");
+    client
+        .write(
+            &big_path,
+            vec![b'a'; READ_MAX_BYTES + 1],
+            Some("text/plain"),
+            None,
+        )
+        .await?;
+    let read_err = client
+        .read(&big_path)
+        .await
+        .expect_err("read over 5 MiB must fail");
+    assert!(read_err.to_string().contains("5 MiB"));
+    client.delete(&big_path).await?;
 
     client.delete(&path).await?;
     client.delete(folder).await?;

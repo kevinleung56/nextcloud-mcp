@@ -105,6 +105,7 @@ impl NextcloudMcp {
 impl NextcloudMcp {
     #[tool(
         name = "nc_list",
+        title = "List Nextcloud folder",
         description = "List files and folders directly inside a Nextcloud folder. Paths are relative to the configured root; omit path for the root. Returns entries sorted by path, excluding the folder itself.",
         annotations(
             title = "List Nextcloud folder",
@@ -128,6 +129,7 @@ impl NextcloudMcp {
 
     #[tool(
         name = "nc_read",
+        title = "Read Nextcloud file",
         description = "Read a file from Nextcloud. Text files return UTF-8 text; binary files return base64 with encoding \"base64\". Refuses files larger than 5 MiB. Returns the file's etag for safe nc_write overwrites.",
         annotations(
             title = "Read Nextcloud file",
@@ -158,6 +160,7 @@ impl NextcloudMcp {
 
     #[tool(
         name = "nc_write",
+        title = "Write Nextcloud file",
         description = "Create or overwrite a Nextcloud file (max 50 MiB). Writes are create-only by default and fail with HTTP 412 if the file exists. To overwrite, pass the current etag as if_match, or \"*\" to force overwrite. Use content_type like \"image/png;base64\" for base64 binary content.",
         annotations(
             title = "Write Nextcloud file",
@@ -196,6 +199,7 @@ impl NextcloudMcp {
 
     #[tool(
         name = "nc_mkdir",
+        title = "Create Nextcloud folder",
         description = "Create a folder in Nextcloud. Fails if the folder already exists.",
         annotations(
             title = "Create Nextcloud folder",
@@ -217,6 +221,7 @@ impl NextcloudMcp {
 
     #[tool(
         name = "nc_delete",
+        title = "Delete Nextcloud file or folder",
         description = "Delete a file or folder in Nextcloud. Nextcloud moves items to the trash bin when enabled; otherwise deletion is permanent.",
         annotations(
             title = "Delete Nextcloud file or folder",
