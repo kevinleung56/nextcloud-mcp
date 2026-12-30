@@ -28,18 +28,54 @@ Python server for the common "upload files from OpenCode" job.
 
 ## Constraints
 
-- Rust edition 2024; crates: `rmcp` 3.17 (stdio + macros), `tokio` 1.x,
-  `reqwest` 0.13 with rustls (no OpenSSL), `quick-xml` 0.43, `serde`/`serde_json`,
-  `base64` 0.23, `tracing` + `tracing-subscriber` (stderr), `anyhow`.
-- Environment variables: `NEXTCLOUD_HOST` (required, e.g.
-  `https://cloud.example.com`), `NEXTCLOUD_USER` (required), `NEXTCLOUD_PASSWORD`
-  (required, app password), `NEXTCLOUD_ROOT` (optional folder prefix, e.g. `AI`).
+- Rust edition 2024; crates: `rmcp` 3.17.1 (stdio + macros; implements MCP
+  `2026-07-28` and is backward compatible with `2025-11-25` and earlier),
+  `tokio` 1.x, `reqwest` 0.13 with rustls (no OpenSSL), `quick-xml` 0.43,
+  `serde`/`serde_json`, `schemars`, `base64` 0.23, `tracing` +
+  `tracing-subscriber` (stderr), `anyhow`.
+- Environment variables: `NEXTCLOUD_HOST` (required; `https://` required except
+  loopback `http://` for local testing), `NEXTCLOUD_USER` (required, no `/`),
+  `NEXTCLOUD_PASSWORD` (required, app password), `NEXTCLOUD_ROOT` (optional
+  folder prefix, e.g. `AI`).
 - Nextcloud WebDAV base: `{HOST}/remote.php/dav/files/{percent-encoded-user}/{path}`.
-- Limits: read at most 5 MiB, write at most 50 MiB (in-memory single request).
-- Tool failures return MCP tool-level errors (`CallToolResult::error`) with
-  concise messages; never include credentials or raw URLs.
-- Logs go to stderr only; stdout is the JSON-RPC channel.
+- Limits: read at most 5 MiB, write at most 50 MiB (in-memory single request);
+  HTTP connect timeout 10 s, request timeout 60 s; at most 4 concurrent
+  Nextcloud requests per process (lean equivalent of spec rate limiting for a
+  single-user local server).
 - License MIT.
+
+## MCP best-practice requirements (from 2026-07-28 spec + security guides)
+
+- **Protocol:** rmcp handles `server/discover` and the stateless
+  `2026-07-28` model, plus the legacy `initialize` handshake used by older
+  clients; test both. Tool list is static and deterministic.
+- **Tool definitions:** names use only `[A-Za-z0-9._-]`; each tool has a clear
+  `title`, an accurate `description` covering semantics, limits and `if_match`
+  behavior, and doc-commented input fields (JSON Schema 2020-12 via schemars).
+  No instructions unrelated to the tool's job.
+- **Annotations:** accurate hints for every tool — list/read: read-only,
+  non-destructive, idempotent, open-world; write/delete: not read-only and
+  destructive; mkdir: not destructive; write/mkdir/delete not idempotent
+  (fail-closed semantics make repeats error); all open-world (network).
+- **Structured output:** every tool returns a typed `Json<T>` result
+  (`schemars::JsonSchema` + `Serialize`), so clients get `outputSchema` and
+  `structuredContent` (rmcp also supplies serialized text for older clients).
+- **Errors:** follow SEP-1303 — input validation, path errors, HTTP failures,
+  timeouts, size caps are tool execution errors (`isError: true`, actionable
+  messages for model self-correction), not protocol errors. Unknown tools and
+  malformed JSON-RPC stay protocol errors (handled by rmcp). Messages never
+  contain credentials, raw URLs, or response bodies; log only class/status.
+- **stdio hygiene:** stdout is exclusively MCP JSON-RPC; all diagnostics via
+  tracing to stderr; never log file content or secrets; exit promptly on EOF.
+- **Local-server security:** no listening socket; credentials only via
+  per-server env config (`{env:...}` in OpenCode, never committed); recommend
+  `NEXTCLOUD_ROOT` confinement, app-password revocation, and treating the
+  binary as trusted local code (client spawns it with user privileges). Docs
+  include a short security section and pinned-release/checksum guidance.
+- **WebDAV safety:** HTTPS with rustls certificate validation; no redirects
+  followed (avoid credential forwarding); validate paths before any network
+  call; enforce read/write size caps while streaming; fail-closed overwrite
+  via `If-None-Match`/`If-Match`.
 
 ## Approaches considered
 
@@ -83,32 +119,45 @@ Modules in a single crate:
   - `mkdir(path)` — `MKCOL`.
   - `delete(path)` — `DELETE`.
   - Errors mapped to short messages with HTTP status only (no URLs/secrets).
-- `src/tools.rs` — rmcp `#[tool_router(server_handler)]` server exposing:
-  - `nc_list(path = "")`
-  - `nc_read(path)`
-  - `nc_write(path, content, content_type?, if_match?)` — `content_type`
-    containing `;base64` decodes base64; that suffix is stripped from the stored
-    Content-Type.
-  - `nc_mkdir(path)`
-  - `nc_delete(path)`
-  Tool inputs implement `schemars::JsonSchema`; JSON results are compact.
+- `src/tools.rs` — rmcp `#[tool_router(server_handler)]` server exposing five
+  tools with titles, descriptions, annotations, and typed `Json<T>` results:
+  - `nc_list(path = "")` → `{ "entries": Entry[] }` (read-only)
+  - `nc_read(path)` → `{ "path", "content_type", "etag", "size", "encoding", "content" }`
+  - `nc_write(path, content, content_type?, if_match?)` → `{ "path", "created",
+    "size", "etag" }` — `content_type` containing `;base64` decodes base64; that
+    suffix is stripped from the stored Content-Type.
+  - `nc_mkdir(path)` → `{ "path", "ok": true }`
+  - `nc_delete(path)` → `{ "path", "ok": true }`
+  Tool inputs and outputs derive `schemars::JsonSchema`; validation and upstream
+  failures return `Err(String)` so rmcp emits tool execution errors.
 - `src/main.rs` — init stderr tracing, load config (exit non-zero with message on
   missing vars), construct client + server, `serve(stdio()).await`, `waiting()`.
 
 ## Testing
 
-- Unit tests: config validation, path normalize/encode/root-join edge cases
-  (`..`, NUL, duplicate slashes, unicode, spaces), base64/content-type parsing,
-  `if_match` header selection, PROPFIND XML fixture parsing (namespaces, entities,
-  percent-encoded hrefs, collection self-entry), read text/base64 selection.
-- Stdio integration test: spawn compiled binary with dummy env, send MCP
-  `initialize` and `tools/list`, assert the five tools appear (no network needed).
+- Unit tests: config validation (including https-required except loopback), path
+  normalize/encode/root-join edge cases (`..`, NUL, duplicate slashes, unicode,
+  spaces, `%`), base64/content-type parsing, `if_match` header selection,
+  PROPFIND XML fixture parsing (namespaces, entities, percent-encoded hrefs,
+  collection self-entry), read text/base64 selection.
+- Stdio integration tests (spawn compiled binary with dummy env, no network):
+  - modern protocol: `server/discover` (protocol `2026-07-28`) followed by
+    `tools/list` with per-request `_meta`; assert supported version, five tools
+    with titles/annotations/output schemas in deterministic order;
+  - legacy fallback: `initialize` (`2025-06-18`), `notifications/initialized`,
+    `tools/list`;
+  - tool error path: `tools/call` `nc_list` with path `"../x"` returns
+    `result.isError = true` (tool execution error, not JSON-RPC error) and no
+    credential appears in the message.
 - Ignored live test (`tests/live_nextcloud.rs`): requires the four env vars and a
-  scratch folder; mkdir → list → write → read → safe-overwrite → delete.
+  scratch folder; mkdir → list → write → read → safe-overwrite → delete; also
+  verifies 5 MiB read cap refusal.
 
 ## Distribution
 
-- `LICENSE` MIT, README with env/tool docs and OpenCode config snippet.
+- `LICENSE` MIT, README with env/tool docs, OpenCode config snippet (per-server
+  env with `{env:NEXTCLOUD_APP_PASSWORD}`), and a short security section
+  (app password scope, `NEXTCLOUD_ROOT`, pinned releases + checksums).
 - CI: fmt, clippy `-D warnings`, tests, `cargo audit` (rustsec action).
 - Release workflow on `v*` tags: build macOS arm64/x86_64 + Linux x86_64/aarch64
   release binaries, attach to GitHub Release with SHA-256 checksums.
