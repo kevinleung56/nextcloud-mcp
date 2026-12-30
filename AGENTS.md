@@ -41,7 +41,11 @@ cargo build --release --locked
     itself is excluded. A 207 whose hrefs never match the configured user
     prefix returns an error (never a silent empty list).
   - `read()`/`read_range()` use HTTP Range (`offset`/`limit`); default/max
-    `READ_MAX_BYTES = 256 KiB`. Chunks are capped while streaming.
+    `READ_MAX_BYTES = 256 KiB`. Chunks are capped while streaming. Parses
+    `Content-Range` for `total_size`/`truncated`/`next_offset`; partial (206)
+    text chunks trim an incomplete trailing UTF-8 sequence and defer it to
+    `next_offset`; HTTP 416 returns an empty chunk (empty file/offset past EOF);
+    `read_range_with_etag()` sends optional `If-Match` for consistent paging.
   - `write()` uses `If-None-Match: *` when `if_match` is omitted (create-only),
     `If-Match: <etag>` for safe overwrite, `If-Match: *` for force overwrite.
     `WRITE_MAX_BYTES = 10 MiB`; size is pre-checked before base64 decode.
@@ -55,8 +59,10 @@ cargo build --release --locked
   order (rmcp router behavior). Each tool has a top-level `title`, title in
   annotations, description, schemas, and annotations. Tool failures use SEP-1303
   tool execution errors (`Err(String)` → `isError: true`), not JSON-RPC errors.
-  Validate `if_match` / `content_type` header values and read limits before
-  network calls. `ReadOutput` includes `offset`.
+  Validate `if_match` / read `etag` / `content_type` header values and read
+  limits before network calls. `ReadOutput` includes `offset`, `total_size`,
+  `truncated`, and `next_offset`; the description warns never to overwrite
+  from a partial read.
 - `src/lib.rs` exposes modules for integration tests; `src/main.rs` runs stdio
   with tracing to stderr only. Never write non-MCP data to stdout.
 

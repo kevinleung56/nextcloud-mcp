@@ -52,15 +52,15 @@ messages, never as credential-bearing or URL-bearing errors.
 | Tool | Annotations | Behavior |
 | --- | --- | --- |
 | `nc_list` | readOnly, idempotent, openWorld | PROPFIND depth 1. Lists entries directly in a folder, sorted by path, excluding the folder itself. Returned paths are relative to `NEXTCLOUD_ROOT`. Response capped at 8 MiB. Returns name, path, is_dir, size, content_type, etag, last_modified. |
-| `nc_read` | readOnly, idempotent, openWorld | GET a file chunk via HTTP Range. Returns up to 256 KiB per call (default and maximum); use `offset` and `limit` (1–262144) to page larger files. UTF-8 without NUL → `encoding: "text"`; otherwise base64 (`encoding: "base64"`). Returns etag for safe overwrites. |
+| `nc_read` | readOnly, idempotent, openWorld | GET a file chunk via HTTP Range. Returns up to 256 KiB per call (default and maximum); use `offset` and `limit` (1–262144) to page larger files. Parses `Content-Range` to return `total_size`, `truncated`, and `next_offset` (HTTP 416 returns an empty chunk for empty files or offsets past EOF). UTF-8 without NUL → `encoding: "text"`, trimming an incomplete trailing character and pointing `next_offset` at it; otherwise base64 (`encoding: "base64"`). If `truncated` is true, do not overwrite the file from that partial chunk; page with `next_offset` and pass the first chunk's `etag` to send `If-Match` and detect changes. A complete read's etag is safe for `nc_write` overwrites. |
 | `nc_write` | destructive, non-idempotent, openWorld | PUT a file (≤ 10 MiB). `if_match` omitted → create-only (`If-None-Match: *`); pass an etag for safe overwrite (`If-Match`); pass `"*"` to force overwrite an existing file. `content_type` containing `;base64` decodes base64 content and strips the suffix. |
 | `nc_mkdir` | non-destructive, non-idempotent, openWorld | MKCOL a folder. Fails if it already exists. |
 | `nc_delete` | destructive, non-idempotent, openWorld | DELETE a file or folder. Uses Nextcloud's trash bin when enabled. |
 
 Transport limits: HTTP connect timeout 10 s, request timeout 60 s, redirects
 disabled, at most 4 concurrent Nextcloud requests, 256 KiB read chunk cap,
-10 MiB write cap, PROPFIND response body cap 8 MiB. `if_match` and
-`content_type` are validated before sending (no empty or control-character
+10 MiB write cap, PROPFIND response body cap 8 MiB. `if_match`, read `etag`,
+and `content_type` are validated before sending (no empty or control-character
 values). `DELETE` treats HTTP 207 multi-status as failure and reports any
 inner error status codes.
 

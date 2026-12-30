@@ -123,6 +123,28 @@ fn modern_discover_and_tools_list() {
     assert_eq!(by_name("nc_read")["annotations"]["readOnlyHint"], true);
     assert_eq!(by_name("nc_write")["annotations"]["destructiveHint"], true);
     assert_eq!(by_name("nc_write")["annotations"]["readOnlyHint"], false);
+
+    let read_desc = by_name("nc_read")["description"].as_str().unwrap();
+    assert!(
+        read_desc.contains("truncated"),
+        "unexpected description: {read_desc}"
+    );
+    assert!(
+        read_desc.contains("partial"),
+        "unexpected description: {read_desc}"
+    );
+    let read_output = &by_name("nc_read")["outputSchema"];
+    for field in ["total_size", "truncated", "next_offset"] {
+        assert!(
+            read_output["properties"].get(field).is_some(),
+            "nc_read output schema missing {field}: {read_output}"
+        );
+    }
+    let read_input = &by_name("nc_read")["inputSchema"];
+    assert!(
+        read_input["properties"].get("etag").is_some(),
+        "nc_read input schema missing etag: {read_input}"
+    );
 }
 
 #[test]

@@ -4,6 +4,22 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- `nc_read` now parses `Content-Range` and returns `total_size`, `truncated`,
+  and `next_offset`; tool descriptions warn not to overwrite a file from a
+  partial chunk. Reads also accept an optional `etag` sent as `If-Match` to
+  detect file changes between pages.
+- Partial text chunks that split a UTF-8 character trim the incomplete trailing
+  bytes instead of returning the whole chunk as base64, and `next_offset`
+  points to the deferred bytes.
+- HTTP 416 on a Range read returns an empty chunk (empty files or offsets past
+  EOF) instead of an error; the live smoke test covers an empty file.
+- Release workflow `test` job now has `contents: read` instead of inheriting
+  `contents: write`.
+
 ## [1.0.0] - 2026-12-30
 
 ### Added

@@ -69,11 +69,27 @@ async fn run(client: &WebDavClient, folder: &str) -> anyhow::Result<()> {
         .await?;
     let first = client.read(&big_path).await?;
     assert_eq!(first.bytes.len(), READ_MAX_BYTES);
+    assert_eq!(first.total_size, Some((READ_MAX_BYTES + 1) as u64));
+    assert!(first.truncated);
+    assert_eq!(first.next_offset, Some(READ_MAX_BYTES as u64));
     let second = client
         .read_range(&big_path, READ_MAX_BYTES as u64, 16)
         .await?;
     assert_eq!(second.bytes, b"a");
+    assert!(!second.truncated);
+    assert_eq!(second.next_offset, None);
     client.delete(&big_path).await?;
+
+    let empty_path = format!("{folder}/empty.txt");
+    client
+        .write(&empty_path, Vec::new(), Some("text/plain"), None)
+        .await?;
+    let empty = client.read(&empty_path).await?;
+    assert!(empty.bytes.is_empty(), "empty file should read as empty");
+    assert_eq!(empty.total_size, Some(0));
+    assert!(!empty.truncated);
+    assert_eq!(empty.next_offset, None);
+    client.delete(&empty_path).await?;
 
     client.delete(&path).await?;
     client.delete(folder).await?;

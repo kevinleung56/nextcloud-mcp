@@ -20,12 +20,15 @@ pub struct ListParams {
 pub struct ReadParams {
     /// File path relative to the configured Nextcloud root.
     pub path: String,
-    /// Byte offset to start reading from. Defaults to 0.
+    /// Byte offset to start reading from. Defaults to 0; use next_offset from a truncated read to continue.
     #[serde(default)]
     pub offset: Option<u64>,
     /// Maximum number of bytes to return (1 to 262144; default 262144 = 256 KiB).
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Optional ETag from a previous read of the same file; sent as If-Match so reads fail if the file changes.
+    #[serde(default)]
+    pub etag: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -69,6 +72,12 @@ pub struct ReadOutput {
     pub content_type: Option<String>,
     /// ETag of the file as read; pass this as if_match to nc_write for a safe overwrite.
     pub etag: Option<String>,
+    /// Total file size in bytes when reported by Nextcloud (from Content-Range or a full response).
+    pub total_size: Option<u64>,
+    /// True when more bytes remain after this chunk; this is not the whole file.
+    pub truncated: bool,
+    /// Byte offset to pass as offset to nc_read for the next chunk when truncated.
+    pub next_offset: Option<u64>,
     /// Byte offset where this chunk starts.
     pub offset: u64,
     /// Decoded chunk size in bytes.
@@ -141,7 +150,7 @@ impl NextcloudMcp {
     #[tool(
         name = "nc_read",
         title = "Read Nextcloud file",
-        description = "Read a chunk of a file from Nextcloud (default/max 256 KiB per call; use offset and limit to page larger files). Text chunks are returned as UTF-8 text; binary chunks as base64 with encoding \"base64\". Returns the file's etag for safe nc_write overwrites.",
+        description = "Read a chunk of a file from Nextcloud (default/max 256 KiB per call). Check total_size and truncated: when truncated is true this is only a partial file, so do NOT overwrite with nc_write using partial content (that would truncate the file). Continue from offset=next_offset and pass the first chunk's etag so paging fails if the file changes. Text chunks are returned as UTF-8 text (trailing split characters are deferred to next_offset); binary chunks as base64. Use the etag from a complete, non-truncated read as if_match for safe nc_write overwrites.",
         annotations(
             title = "Read Nextcloud file",
             read_only_hint = true,
@@ -159,9 +168,11 @@ impl NextcloudMcp {
         let offset = params.offset.unwrap_or(0);
         let limit = params.limit.unwrap_or(READ_MAX_BYTES);
         validate_read_limit(limit)?;
+        let etag = params.etag.as_deref();
+        validate_read_etag(etag)?;
         let downloaded = self
             .client
-            .read_range(&path, offset, limit)
+            .read_range_with_etag(&path, offset, limit, etag)
             .await
             .map_err(|e| e.to_string())?;
         let size = downloaded.bytes.len();
@@ -170,6 +181,9 @@ impl NextcloudMcp {
             path,
             content_type: downloaded.content_type,
             etag: downloaded.etag,
+            total_size: downloaded.total_size,
+            truncated: downloaded.truncated,
+            next_offset: downloaded.next_offset,
             offset,
             size,
             encoding: encoding.to_string(),
@@ -268,27 +282,43 @@ impl NextcloudMcp {
 #[tool_handler(
     name = "nextcloud-mcp",
     version = "1.0.0",
-    instructions = "Use nc_list to inspect folders, nc_read to fetch a file with its etag, nc_write to create or safely overwrite files, nc_mkdir to create folders, and nc_delete to remove files. Paths are relative to the configured Nextcloud root; prefer safe etag-based overwrites over if_match=\"*\"."
+    instructions = "Use nc_list to inspect folders, nc_read to fetch a file with its etag, nc_write to create or safely overwrite files, nc_mkdir to create folders, and nc_delete to remove files. nc_read may return partial chunks (truncated=true): never overwrite a file from partial content; continue with next_offset and pass the first etag for consistent paging. Paths are relative to the configured Nextcloud root; prefer safe etag-based overwrites over if_match=\"*\"."
 )]
 impl ServerHandler for NextcloudMcp {}
 
-fn validate_if_match(if_match: Option<&str>) -> Result<(), String> {
-    let Some(value) = if_match else {
+fn validate_etag_header(field: &str, value: Option<&str>) -> Result<(), String> {
+    let Some(value) = value else {
         return Ok(());
     };
     if value.trim().is_empty() {
-        return Err("if_match must be an ETag or \"*\"; omit it to create a new file".into());
+        return Err(format!(
+            "{field} must be an ETag or \"*\"; omit it to use the default"
+        ));
     }
     if value.chars().any(char::is_control) {
-        return Err("if_match must not contain control characters or newlines".into());
+        return Err(format!(
+            "{field} must not contain control characters or newlines"
+        ));
     }
     if value.trim() != value {
-        return Err("if_match must not have leading or trailing whitespace".into());
+        return Err(format!(
+            "{field} must not have leading or trailing whitespace"
+        ));
     }
     if reqwest::header::HeaderValue::from_str(value).is_err() {
-        return Err("if_match contains characters not allowed in an HTTP header".into());
+        return Err(format!(
+            "{field} contains characters not allowed in an HTTP header"
+        ));
     }
     Ok(())
+}
+
+fn validate_if_match(if_match: Option<&str>) -> Result<(), String> {
+    validate_etag_header("if_match", if_match)
+}
+
+fn validate_read_etag(etag: Option<&str>) -> Result<(), String> {
+    validate_etag_header("etag", etag)
 }
 
 fn validate_read_limit(limit: usize) -> Result<(), String> {

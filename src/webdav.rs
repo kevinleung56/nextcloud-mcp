@@ -6,7 +6,7 @@ use base64::engine::general_purpose::STANDARD;
 use quick_xml::Reader;
 use quick_xml::events::{BytesRef, Event};
 use reqwest::StatusCode;
-use reqwest::header::{CONTENT_TYPE, ETAG};
+use reqwest::header::{CONTENT_RANGE, CONTENT_TYPE, ETAG};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -43,6 +43,49 @@ pub struct Downloaded {
     pub bytes: Vec<u8>,
     pub content_type: Option<String>,
     pub etag: Option<String>,
+    pub total_size: Option<u64>,
+    pub truncated: bool,
+    pub next_offset: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ContentRange {
+    total: Option<u64>,
+}
+
+fn parse_content_range(value: &str) -> Option<ContentRange> {
+    let mut parts = value.trim().splitn(2, char::is_whitespace);
+    let unit = parts.next()?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range, total) = parts.next()?.trim().split_once('/')?;
+    let total = match total.trim() {
+        "*" => None,
+        value => Some(value.parse::<u64>().ok()?),
+    };
+    let range = range.trim();
+    if range == "*" {
+        return Some(ContentRange { total });
+    }
+    let (start, end) = range.split_once('-')?;
+    let start = start.trim().parse::<u64>().ok()?;
+    let end = end.trim().parse::<u64>().ok()?;
+    if start > end || total.is_some_and(|total| end >= total) {
+        return None;
+    }
+    Some(ContentRange { total })
+}
+
+fn trim_incomplete_utf8_suffix(bytes: &[u8]) -> usize {
+    if bytes.contains(&0) {
+        return bytes.len();
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(_) => bytes.len(),
+        Err(err) if err.error_len().is_none() && err.valid_up_to() > 0 => err.valid_up_to(),
+        Err(_) => bytes.len(),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -396,36 +439,82 @@ impl WebDavClient {
         offset: u64,
         limit: usize,
     ) -> anyhow::Result<Downloaded> {
+        self.read_range_with_etag(path, offset, limit, None).await
+    }
+
+    pub async fn read_range_with_etag(
+        &self,
+        path: &str,
+        offset: u64,
+        limit: usize,
+        etag: Option<&str>,
+    ) -> anyhow::Result<Downloaded> {
         if limit == 0 || limit > READ_MAX_BYTES {
             bail!("limit must be between 1 and 262144 bytes (256 KiB)");
         }
         let path = normalize_tool_path(path, false).map_err(|e| anyhow!("invalid path: {e}"))?;
         let _permit = self.permit().await?;
         let end = offset.saturating_add(limit as u64).saturating_sub(1);
-        let mut response = self
+        let mut request = self
             .http
             .get(self.url_for(&path, false))
             .basic_auth(&self.user, Some(&self.password))
-            .header("range", format!("bytes={offset}-{end}"))
-            .send()
-            .await
-            .map_err(net_error)?;
+            .header("range", format!("bytes={offset}-{end}"));
+        if let Some(etag) = etag {
+            request = request.header("if-match", etag);
+        }
+        let mut response = request.send().await.map_err(net_error)?;
         let status = response.status();
+        let content_type = header_string(&response, CONTENT_TYPE);
+        let etag = header_string(&response, ETAG);
+        let content_range =
+            header_string(&response, CONTENT_RANGE).and_then(|value| parse_content_range(&value));
+        if status == StatusCode::RANGE_NOT_SATISFIABLE {
+            return Ok(Downloaded {
+                bytes: Vec::new(),
+                content_type,
+                etag,
+                total_size: content_range.and_then(|range| range.total),
+                truncated: false,
+                next_offset: None,
+            });
+        }
         if !status.is_success() {
-            return Err(status_error(status, Op::Generic));
+            return Err(status_error(status, Op::Read));
         }
         if offset > 0 && status == StatusCode::OK {
             bail!("Nextcloud ignored the Range request for offset reads");
         }
-        let content_type = header_string(&response, CONTENT_TYPE);
-        let etag = header_string(&response, ETAG);
-        let bytes =
+        let mut bytes =
             read_body_limited(&mut response, limit, "file exceeds the 256 KiB read limit").await?;
-        Ok(Downloaded {
-            bytes,
-            content_type,
-            etag,
-        })
+        if status == StatusCode::PARTIAL_CONTENT {
+            let raw_len = bytes.len();
+            let trim_len = trim_incomplete_utf8_suffix(&bytes);
+            bytes.truncate(trim_len);
+            let total_size = content_range.and_then(|range| range.total);
+            let more = match total_size {
+                Some(total) => offset.saturating_add(bytes.len() as u64) < total,
+                None => raw_len > trim_len || raw_len >= limit,
+            };
+            Ok(Downloaded {
+                bytes,
+                content_type,
+                etag,
+                total_size,
+                truncated: more,
+                next_offset: more.then_some(offset.saturating_add(trim_len as u64)),
+            })
+        } else {
+            let total_size = Some(bytes.len() as u64);
+            Ok(Downloaded {
+                bytes,
+                content_type,
+                etag,
+                total_size,
+                truncated: false,
+                next_offset: None,
+            })
+        }
     }
 
     pub async fn write(
@@ -593,6 +682,7 @@ fn net_error(err: reqwest::Error) -> anyhow::Error {
 #[derive(Clone, Copy)]
 enum Op {
     Generic,
+    Read,
     Write,
     Mkdir,
 }
@@ -611,6 +701,9 @@ fn status_error(status: StatusCode, op: Op) -> anyhow::Error {
             anyhow!("parent folder does not exist or path conflicts (HTTP 409)")
         }
         409 if matches!(op, Op::Mkdir) => anyhow!("parent folder does not exist (HTTP 409)"),
+        412 if matches!(op, Op::Read) => {
+            anyhow!("precondition failed (HTTP 412): file changed or etag does not match")
+        }
         412 => anyhow!(
             "precondition failed (HTTP 412): file may already exist, be missing, or have a different etag"
         ),

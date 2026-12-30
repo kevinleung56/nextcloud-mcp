@@ -145,9 +145,11 @@ fn write_response(stream: &mut TcpStream, response: Response) {
         200 => "OK",
         201 => "Created",
         204 => "No Content",
+        206 => "Partial Content",
         207 => "Multi-Status",
         302 => "Found",
         412 => "Precondition Failed",
+        416 => "Range Not Satisfiable",
         _ => "Status",
     };
     let mut out = format!("HTTP/1.1 {} {}\r\n", response.status, reason);
@@ -339,6 +341,113 @@ async fn read_range_sends_range_header_and_returns_partial() {
     assert_eq!(
         requests[0].headers.get("range").map(String::as_str),
         Some("bytes=10-13")
+    );
+}
+
+#[tokio::test]
+async fn read_range_reports_total_and_truncation_from_content_range() {
+    let server = MockServer::start(|_| {
+        Response::new(206)
+            .header("Content-Range", "bytes 10-13/20")
+            .header("Content-Type", "text/plain")
+            .body("data")
+    });
+    let client = WebDavClient::new(&config(server.url())).unwrap();
+    let read = client.read_range("a.txt", 10, 4).await.unwrap();
+    assert_eq!(read.bytes, b"data");
+    assert_eq!(read.total_size, Some(20));
+    assert!(read.truncated);
+    assert_eq!(read.next_offset, Some(14));
+}
+
+#[tokio::test]
+async fn read_range_reports_complete_chunk_when_range_ends_at_total() {
+    let server = MockServer::start(|_| {
+        Response::new(206)
+            .header("Content-Range", "bytes 0-3/4")
+            .body("data")
+    });
+    let client = WebDavClient::new(&config(server.url())).unwrap();
+    let read = client.read_range("a.txt", 0, 4).await.unwrap();
+    assert_eq!(read.bytes, b"data");
+    assert_eq!(read.total_size, Some(4));
+    assert!(!read.truncated);
+    assert_eq!(read.next_offset, None);
+}
+
+#[tokio::test]
+async fn read_range_416_returns_empty_chunk_past_eof() {
+    let server = MockServer::start(|_| Response::new(416).header("Content-Range", "bytes */5"));
+    let client = WebDavClient::new(&config(server.url())).unwrap();
+    let read = client.read_range("a.txt", 10, 4).await.unwrap();
+    assert!(read.bytes.is_empty());
+    assert_eq!(read.total_size, Some(5));
+    assert!(!read.truncated);
+    assert_eq!(read.next_offset, None);
+}
+
+#[tokio::test]
+async fn read_range_416_returns_empty_chunk_for_empty_file() {
+    let server = MockServer::start(|_| Response::new(416).header("Content-Range", "bytes */0"));
+    let client = WebDavClient::new(&config(server.url())).unwrap();
+    let read = client.read_range("empty.txt", 0, 4).await.unwrap();
+    assert!(read.bytes.is_empty());
+    assert_eq!(read.total_size, Some(0));
+    assert!(!read.truncated);
+    assert_eq!(read.next_offset, None);
+}
+
+#[tokio::test]
+async fn read_range_trims_incomplete_utf8_suffix_and_returns_next_offset() {
+    let server = MockServer::start(|_| {
+        Response::new(206)
+            .header("Content-Range", "bytes 0-1/3")
+            .header("Content-Type", "text/plain")
+            .body(vec![0x61, 0xC3])
+    });
+    let client = WebDavClient::new(&config(server.url())).unwrap();
+    let read = client.read_range("a.txt", 0, 2).await.unwrap();
+    assert_eq!(read.bytes, b"a");
+    assert_eq!(read.total_size, Some(3));
+    assert!(read.truncated);
+    assert_eq!(read.next_offset, Some(1));
+    assert_eq!(encode_read_content(&read.bytes), ("a".to_string(), "text"));
+}
+
+#[tokio::test]
+async fn read_range_does_not_trim_binary_chunk() {
+    let server = MockServer::start(|_| {
+        Response::new(206)
+            .header("Content-Range", "bytes 0-1/4")
+            .header("Content-Type", "application/octet-stream")
+            .body(vec![0xff, 0xfe])
+    });
+    let client = WebDavClient::new(&config(server.url())).unwrap();
+    let read = client.read_range("a.bin", 0, 2).await.unwrap();
+    assert_eq!(read.bytes, vec![0xff, 0xfe]);
+    assert!(read.truncated);
+    assert_eq!(encode_read_content(&read.bytes).1, "base64");
+}
+
+#[tokio::test]
+async fn read_range_sends_if_match_etag() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let captured = seen.clone();
+    let server = MockServer::start(move |req| {
+        captured.lock().unwrap().push(req);
+        Response::new(206)
+            .header("Content-Range", "bytes 0-3/4")
+            .body("data")
+    });
+    let client = WebDavClient::new(&config(server.url())).unwrap();
+    client
+        .read_range_with_etag("a.txt", 0, 4, Some("\"abc\""))
+        .await
+        .unwrap();
+    let requests = seen.lock().unwrap();
+    assert_eq!(
+        requests[0].headers.get("if-match").map(String::as_str),
+        Some("\"abc\"")
     );
 }
 
