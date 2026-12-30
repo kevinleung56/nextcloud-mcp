@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
-pub const READ_MAX_BYTES: usize = 5 * 1024 * 1024;
-pub const WRITE_MAX_BYTES: usize = 50 * 1024 * 1024;
+pub const READ_MAX_BYTES: usize = 256 * 1024;
+pub const WRITE_MAX_BYTES: usize = 10 * 1024 * 1024;
 pub const PROPFIND_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
@@ -77,7 +77,7 @@ pub fn check_write_content_len(
         WRITE_MAX_BYTES
     };
     if content_len > max {
-        bail!("content exceeds the 50 MiB write limit");
+        bail!("content exceeds the 10 MiB write limit");
     }
     Ok(())
 }
@@ -176,6 +176,8 @@ fn finish_entry(
     root: &str,
     requested_path: &str,
     out: &mut Vec<Entry>,
+    hrefs_seen: &mut usize,
+    matched_prefix: &mut bool,
 ) {
     let Some(href) = pending.href else {
         return;
@@ -184,10 +186,12 @@ fn finish_entry(
     if href.is_empty() {
         return;
     }
+    *hrefs_seen += 1;
     let decoded = percent_decode(href);
     let Some(rest) = decoded.strip_prefix(base_path) else {
         return;
     };
+    *matched_prefix = true;
     let account_path = rest.trim_end_matches('/').to_string();
     if account_path.is_empty() {
         return;
@@ -230,6 +234,8 @@ pub fn parse_multistatus(
     let mut entries = Vec::new();
     let mut pending = PendingEntry::default();
     let mut field: Option<Field> = None;
+    let mut hrefs_seen = 0usize;
+    let mut matched_prefix = false;
 
     loop {
         match reader.read_event() {
@@ -265,6 +271,8 @@ pub fn parse_multistatus(
                             root,
                             requested_path,
                             &mut entries,
+                            &mut hrefs_seen,
+                            &mut matched_prefix,
                         );
                         field = None;
                     }
@@ -288,6 +296,11 @@ pub fn parse_multistatus(
         }
     }
 
+    if hrefs_seen > 0 && !matched_prefix {
+        bail!(
+            "Nextcloud returned folder listings that do not match NEXTCLOUD_USER; check that NEXTCLOUD_USER matches this account's Nextcloud user ID"
+        );
+    }
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(entries)
 }
@@ -374,26 +387,40 @@ impl WebDavClient {
     }
 
     pub async fn read(&self, path: &str) -> anyhow::Result<Downloaded> {
+        self.read_range(path, 0, READ_MAX_BYTES).await
+    }
+
+    pub async fn read_range(
+        &self,
+        path: &str,
+        offset: u64,
+        limit: usize,
+    ) -> anyhow::Result<Downloaded> {
+        if limit == 0 || limit > READ_MAX_BYTES {
+            bail!("limit must be between 1 and 262144 bytes (256 KiB)");
+        }
         let path = normalize_tool_path(path, false).map_err(|e| anyhow!("invalid path: {e}"))?;
         let _permit = self.permit().await?;
+        let end = offset.saturating_add(limit as u64).saturating_sub(1);
         let mut response = self
             .http
             .get(self.url_for(&path, false))
             .basic_auth(&self.user, Some(&self.password))
+            .header("range", format!("bytes={offset}-{end}"))
             .send()
             .await
             .map_err(net_error)?;
-        if !response.status().is_success() {
-            return Err(status_error(response.status(), Op::Generic));
+        let status = response.status();
+        if !status.is_success() {
+            return Err(status_error(status, Op::Generic));
+        }
+        if offset > 0 && status == StatusCode::OK {
+            bail!("Nextcloud ignored the Range request for offset reads");
         }
         let content_type = header_string(&response, CONTENT_TYPE);
         let etag = header_string(&response, ETAG);
-        let bytes = read_body_limited(
-            &mut response,
-            READ_MAX_BYTES,
-            "file exceeds the 5 MiB read limit",
-        )
-        .await?;
+        let bytes =
+            read_body_limited(&mut response, limit, "file exceeds the 256 KiB read limit").await?;
         Ok(Downloaded {
             bytes,
             content_type,
@@ -411,7 +438,7 @@ impl WebDavClient {
         let path = normalize_tool_path(path, false).map_err(|e| anyhow!("invalid path: {e}"))?;
         let size = bytes.len();
         if size > WRITE_MAX_BYTES {
-            bail!("content exceeds the 50 MiB write limit");
+            bail!("content exceeds the 10 MiB write limit");
         }
         let _permit = self.permit().await?;
         let (header_name, header_value) = if_match_header(if_match);
@@ -456,7 +483,7 @@ impl WebDavClient {
     pub async fn delete(&self, path: &str) -> anyhow::Result<()> {
         let path = normalize_tool_path(path, false).map_err(|e| anyhow!("invalid path: {e}"))?;
         let _permit = self.permit().await?;
-        let response = self
+        let mut response = self
             .http
             .delete(self.url_for(&path, false))
             .basic_auth(&self.user, Some(&self.password))
@@ -464,11 +491,61 @@ impl WebDavClient {
             .await
             .map_err(net_error)?;
         let status = response.status();
-        if !matches!(status.as_u16(), 200 | 204 | 207) {
-            return Err(status_error(status, Op::Generic));
+        if matches!(status.as_u16(), 200 | 204) {
+            return Ok(());
         }
-        Ok(())
+        if status == StatusCode::MULTI_STATUS {
+            let body = read_body_limited(
+                &mut response,
+                PROPFIND_MAX_BYTES,
+                "delete response exceeds the 8 MiB limit",
+            )
+            .await?;
+            let xml = String::from_utf8_lossy(&body);
+            let codes = multistatus_status_codes(&xml);
+            if codes.is_empty() {
+                bail!("delete failed (HTTP 207 multi-status)");
+            }
+            let list = codes
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!("delete failed (HTTP {list})");
+        }
+        Err(status_error(status, Op::Generic))
     }
+}
+
+fn multistatus_status_codes(xml: &str) -> Vec<u16> {
+    let mut reader = Reader::from_str(xml);
+    let mut in_status = false;
+    let mut text = String::new();
+    let mut codes = Vec::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) if local(e.name().as_ref()) == "status" => {
+                in_status = true;
+                text.clear();
+            }
+            Ok(Event::Text(e)) if in_status => text.push_str(&e.xml10_content()),
+            Ok(Event::End(e)) if local(e.name().as_ref()) == "status" => {
+                in_status = false;
+                if let Some(code) = text
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|token| token.parse::<u16>().ok())
+                {
+                    codes.push(code);
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    codes.sort_unstable();
+    codes.dedup();
+    codes
 }
 
 async fn read_body_limited(
@@ -618,6 +695,32 @@ mod tests {
     }
 
     #[test]
+    fn errors_when_no_href_matches_configured_user_prefix() {
+        let fixture = r#"<d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>/remote.php/dav/files/Alice/AI/</d:href>
+    <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat>
+  </d:response>
+</d:multistatus>"#;
+        let err = parse_multistatus(fixture, "/remote.php/dav/files/alice/", "AI", "")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("NEXTCLOUD_USER"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn accepts_empty_folder_when_self_href_matches_prefix() {
+        let fixture = r#"<d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>/remote.php/dav/files/alice/AI/</d:href>
+    <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat>
+  </d:response>
+</d:multistatus>"#;
+        let entries = parse_multistatus(fixture, "/remote.php/dav/files/alice/", "AI", "").unwrap();
+        assert!(entries.is_empty());
+    }
+
+    #[test]
     fn entry_schema_has_field_descriptions() {
         let schema = serde_json::to_value(schemars::schema_for!(Entry)).unwrap();
         for field in [
@@ -667,7 +770,7 @@ mod tests {
             check_write_content_len(WRITE_MAX_BYTES + 1, None)
                 .unwrap_err()
                 .to_string()
-                .contains("50 MiB")
+                .contains("10 MiB")
         );
         let max_b64 = (WRITE_MAX_BYTES / 3) * 4 + 4;
         assert!(check_write_content_len(max_b64, Some("application/octet-stream;base64")).is_ok());

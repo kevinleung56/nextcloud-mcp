@@ -67,11 +67,12 @@ async fn run(client: &WebDavClient, folder: &str) -> anyhow::Result<()> {
             None,
         )
         .await?;
-    let read_err = client
-        .read(&big_path)
-        .await
-        .expect_err("read over 5 MiB must fail");
-    assert!(read_err.to_string().contains("5 MiB"));
+    let first = client.read(&big_path).await?;
+    assert_eq!(first.bytes.len(), READ_MAX_BYTES);
+    let second = client
+        .read_range(&big_path, READ_MAX_BYTES as u64, 16)
+        .await?;
+    assert_eq!(second.bytes, b"a");
     client.delete(&big_path).await?;
 
     client.delete(&path).await?;

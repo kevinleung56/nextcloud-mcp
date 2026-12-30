@@ -1,6 +1,7 @@
 use crate::path::normalize_tool_path;
 use crate::webdav::{
-    Entry, WebDavClient, check_write_content_len, decode_write_content, encode_read_content,
+    Entry, READ_MAX_BYTES, WebDavClient, check_write_content_len, decode_write_content,
+    encode_read_content,
 };
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{Json, ServerHandler, tool, tool_handler, tool_router};
@@ -19,6 +20,12 @@ pub struct ListParams {
 pub struct ReadParams {
     /// File path relative to the configured Nextcloud root.
     pub path: String,
+    /// Byte offset to start reading from. Defaults to 0.
+    #[serde(default)]
+    pub offset: Option<u64>,
+    /// Maximum number of bytes to return (1 to 262144; default 262144 = 256 KiB).
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -62,7 +69,9 @@ pub struct ReadOutput {
     pub content_type: Option<String>,
     /// ETag of the file as read; pass this as if_match to nc_write for a safe overwrite.
     pub etag: Option<String>,
-    /// Decoded file size in bytes.
+    /// Byte offset where this chunk starts.
+    pub offset: u64,
+    /// Decoded chunk size in bytes.
     pub size: usize,
     /// "text" for UTF-8 text content, or "base64" for binary content.
     pub encoding: String,
@@ -132,7 +141,7 @@ impl NextcloudMcp {
     #[tool(
         name = "nc_read",
         title = "Read Nextcloud file",
-        description = "Read a file from Nextcloud. Text files return UTF-8 text; binary files return base64 with encoding \"base64\". Refuses files larger than 5 MiB. Returns the file's etag for safe nc_write overwrites.",
+        description = "Read a chunk of a file from Nextcloud (default/max 256 KiB per call; use offset and limit to page larger files). Text chunks are returned as UTF-8 text; binary chunks as base64 with encoding \"base64\". Returns the file's etag for safe nc_write overwrites.",
         annotations(
             title = "Read Nextcloud file",
             read_only_hint = true,
@@ -147,13 +156,21 @@ impl NextcloudMcp {
     ) -> Result<Json<ReadOutput>, String> {
         let path =
             normalize_tool_path(&params.path, false).map_err(|e| format!("invalid path: {e}"))?;
-        let downloaded = self.client.read(&path).await.map_err(|e| e.to_string())?;
+        let offset = params.offset.unwrap_or(0);
+        let limit = params.limit.unwrap_or(READ_MAX_BYTES);
+        validate_read_limit(limit)?;
+        let downloaded = self
+            .client
+            .read_range(&path, offset, limit)
+            .await
+            .map_err(|e| e.to_string())?;
         let size = downloaded.bytes.len();
         let (content, encoding) = encode_read_content(&downloaded.bytes);
         Ok(Json(ReadOutput {
             path,
             content_type: downloaded.content_type,
             etag: downloaded.etag,
+            offset,
             size,
             encoding: encoding.to_string(),
             content,
@@ -163,7 +180,7 @@ impl NextcloudMcp {
     #[tool(
         name = "nc_write",
         title = "Write Nextcloud file",
-        description = "Create or overwrite a Nextcloud file (max 50 MiB). Writes are create-only by default and fail with HTTP 412 if the file exists. To overwrite, pass the current etag as if_match, or \"*\" to force overwrite. Use content_type like \"image/png;base64\" for base64 binary content.",
+        description = "Create or overwrite a Nextcloud file (max 10 MiB). Writes are create-only by default and fail with HTTP 412 if the file exists. To overwrite, pass the current etag as if_match, or \"*\" to force overwrite. Use content_type like \"image/png;base64\" for base64 binary content.",
         annotations(
             title = "Write Nextcloud file",
             read_only_hint = false,
@@ -274,6 +291,15 @@ fn validate_if_match(if_match: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_read_limit(limit: usize) -> Result<(), String> {
+    if limit == 0 || limit > READ_MAX_BYTES {
+        return Err(format!(
+            "limit must be between 1 and {READ_MAX_BYTES} bytes (256 KiB)"
+        ));
+    }
+    Ok(())
+}
+
 fn validate_content_type(content_type: Option<&str>) -> Result<(), String> {
     let Some(value) = content_type else {
         return Ok(());
@@ -313,5 +339,13 @@ mod tests {
         assert!(control.contains("control"), "unexpected message: {control}");
         assert!(validate_content_type(Some("text/é")).is_err());
         assert!(validate_content_type(Some("")).is_err());
+    }
+
+    #[test]
+    fn validates_read_limit() {
+        assert!(validate_read_limit(1).is_ok());
+        assert!(validate_read_limit(READ_MAX_BYTES).is_ok());
+        assert!(validate_read_limit(0).is_err());
+        assert!(validate_read_limit(READ_MAX_BYTES + 1).is_err());
     }
 }

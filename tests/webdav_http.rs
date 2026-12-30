@@ -276,6 +276,29 @@ async fn write_conflict_maps_to_parent_hint() {
 }
 
 #[tokio::test]
+async fn delete_207_reports_inner_failure() {
+    let xml = r#"<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>/remote.php/dav/files/alice/a.txt</d:href>
+    <d:status>HTTP/1.1 423 Locked</d:status>
+  </d:response>
+</d:multistatus>"#;
+    let server = MockServer::start(move |_| Response::new(207).body(xml));
+    let client = WebDavClient::new(&config(server.url())).unwrap();
+    let err = client.delete("a.txt").await.unwrap_err().to_string();
+    assert!(err.contains("delete failed"), "unexpected error: {err}");
+    assert!(err.contains("423"), "unexpected error: {err}");
+}
+
+#[tokio::test]
+async fn delete_success_204_is_ok() {
+    let server = MockServer::start(|_| Response::new(204));
+    let client = WebDavClient::new(&config(server.url())).unwrap();
+    client.delete("a.txt").await.unwrap();
+}
+
+#[tokio::test]
 async fn redirect_is_not_followed() {
     let server =
         MockServer::start(|_| Response::new(302).header("Location", "http://127.0.0.1:9/evil"));
@@ -293,7 +316,42 @@ async fn read_rejects_oversized_content_length() {
     });
     let client = WebDavClient::new(&config(server.url())).unwrap();
     let err = client.read("big.bin").await.unwrap_err().to_string();
-    assert!(err.contains("5 MiB"), "unexpected error: {err}");
+    assert!(err.contains("256 KiB"), "unexpected error: {err}");
+}
+
+#[tokio::test]
+async fn read_range_sends_range_header_and_returns_partial() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let captured = seen.clone();
+    let server = MockServer::start(move |req| {
+        captured.lock().unwrap().push(req);
+        Response::new(206)
+            .header("Content-Type", "text/plain")
+            .header("ETag", "\"e\"")
+            .body("data")
+    });
+    let client = WebDavClient::new(&config(server.url())).unwrap();
+    let read = client.read_range("a.txt", 10, 4).await.unwrap();
+    assert_eq!(read.bytes, b"data");
+    assert_eq!(read.content_type.as_deref(), Some("text/plain"));
+    assert_eq!(read.etag.as_deref(), Some("\"e\""));
+    let requests = seen.lock().unwrap();
+    assert_eq!(
+        requests[0].headers.get("range").map(String::as_str),
+        Some("bytes=10-13")
+    );
+}
+
+#[tokio::test]
+async fn read_range_errors_when_server_ignores_range() {
+    let server = MockServer::start(|_| Response::new(200).body("full file"));
+    let client = WebDavClient::new(&config(server.url())).unwrap();
+    let err = client
+        .read_range("a.txt", 3, 4)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Range"), "unexpected error: {err}");
 }
 
 #[tokio::test]
@@ -305,7 +363,7 @@ async fn read_rejects_oversized_stream_without_content_length() {
     });
     let client = WebDavClient::new(&config(server.url())).unwrap();
     let err = client.read("big.bin").await.unwrap_err().to_string();
-    assert!(err.contains("5 MiB"), "unexpected error: {err}");
+    assert!(err.contains("256 KiB"), "unexpected error: {err}");
 }
 
 #[tokio::test]

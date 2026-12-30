@@ -2,7 +2,7 @@
 name = "nextcloud-mcp"
 version = "1.0.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "MIT"
 description = "Lean Nextcloud WebDAV MCP server over stdio"
 

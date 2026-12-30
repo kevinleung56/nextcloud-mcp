@@ -15,16 +15,23 @@ All notable changes to this project are documented here. The format follows
 - Fail-closed writes: create-only by default (`If-None-Match: *`), etag-safe
   overwrite (`If-Match`), and explicit force overwrite (`"*"`); base64 binary
   uploads using the `;base64` content-type suffix.
-- `NEXTCLOUD_ROOT` folder confinement with root-relative listing paths.
+- `NEXTCLOUD_ROOT` folder confinement with root-relative listing paths; folder
+  listing errors when no href matches the configured `NEXTCLOUD_USER` prefix.
 - Path traversal validation, percent-encoding, HTTPS enforcement (loopback
   http only for tests), disabled redirects, request/connect timeouts, and a
   4-request concurrency cap.
-- Size caps: 5 MiB reads, 50 MiB writes (pre-checked before base64 decode),
-  8 MiB PROPFIND listings with streaming enforcement.
-- Actionable SEP-1303 tool execution errors for validation, HTTP status,
-  timeout, size, and connection failures; credentials/URLs/response bodies are
-  never surfaced.
+- Read chunks of up to 256 KiB per call (default and maximum) with `offset` and
+  `limit` parameters backed by HTTP Range requests, reporting chunk offset and
+  etag for safe overwrites.
+- Write cap of 10 MiB with a pre-decode size check; PROPFIND listings streamed
+  with an 8 MiB cap; DELETE treats HTTP 207 multi-status as failure and reports
+  inner status codes.
+- Actionable SEP-1303 tool execution errors for validation (including
+  `if_match`/`content_type` header validation), HTTP status (including 405
+  mkdir and 409 write hints), timeout, size, and connection failures;
+  credentials/URLs/response bodies are never surfaced.
 - Unit tests, MCP stdio integration tests (modern + legacy + tool errors),
   mock-HTTP safety tests, and an ignored live Nextcloud smoke test.
-- README, MIT license, CI (fmt, clippy, tests, cargo audit), and tagged release
-  workflow producing macOS/Linux binaries with SHA-256 checksums.
+- README, MIT license, MSRV 1.89, CI (fmt, clippy, tests, MSRV check, cargo
+  audit), and tagged release workflow that runs tests first, pins third-party
+  actions to commit SHAs, and produces SHA-256 checksummed macOS/Linux binaries.
