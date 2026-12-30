@@ -1,0 +1,19 @@
+[package]
+name = "nextcloud-mcp"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Lean Nextcloud WebDAV MCP server over stdio"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.23"
+quick-xml = "0.43"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+rmcp = { version = "3.17.1", features = ["transport-io"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
