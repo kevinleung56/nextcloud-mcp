@@ -133,8 +133,12 @@ fn modern_discover_and_tools_list() {
         read_desc.contains("partial"),
         "unexpected description: {read_desc}"
     );
+    assert!(
+        read_desc.contains("complete") && read_desc.contains("assembled"),
+        "unexpected description: {read_desc}"
+    );
     let read_output = &by_name("nc_read")["outputSchema"];
-    for field in ["total_size", "truncated", "next_offset"] {
+    for field in ["total_size", "truncated", "next_offset", "complete"] {
         assert!(
             read_output["properties"].get(field).is_some(),
             "nc_read output schema missing {field}: {read_output}"
@@ -144,6 +148,13 @@ fn modern_discover_and_tools_list() {
     assert!(
         read_input["properties"].get("etag").is_some(),
         "nc_read input schema missing etag: {read_input}"
+    );
+    let offset_desc = read_input["properties"]["offset"]["description"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        offset_desc.contains("UTF-8"),
+        "offset description should warn about UTF-8 splits: {offset_desc}"
     );
 }
 

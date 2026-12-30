@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `nc_read` now returns `complete` (true only when `offset == 0` and
+  `truncated == false`) so a final page at nonzero offset is never mistaken for
+  the whole file; descriptions and README instruct overwriting only when
+  `complete` is true or all pages have been assembled from offset 0.
 - `nc_read` now parses `Content-Range` and returns `total_size`, `truncated`,
   and `next_offset`; tool descriptions warn not to overwrite a file from a
   partial chunk. Reads also accept an optional `etag` sent as `If-Match` to

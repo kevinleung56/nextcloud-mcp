@@ -20,7 +20,7 @@ pub struct ListParams {
 pub struct ReadParams {
     /// File path relative to the configured Nextcloud root.
     pub path: String,
-    /// Byte offset to start reading from. Defaults to 0; use next_offset from a truncated read to continue.
+    /// Byte offset to start reading from. Defaults to 0; use next_offset from a previous read to continue. An offset inside a multi-byte UTF-8 character may return that chunk as base64.
     #[serde(default)]
     pub offset: Option<u64>,
     /// Maximum number of bytes to return (1 to 262144; default 262144 = 256 KiB).
@@ -76,6 +76,8 @@ pub struct ReadOutput {
     pub total_size: Option<u64>,
     /// True when more bytes remain after this chunk; this is not the whole file.
     pub truncated: bool,
+    /// True only when this response holds the entire file (offset is 0 and truncated is false).
+    pub complete: bool,
     /// Byte offset to pass as offset to nc_read for the next chunk when truncated.
     pub next_offset: Option<u64>,
     /// Byte offset where this chunk starts.
@@ -150,7 +152,7 @@ impl NextcloudMcp {
     #[tool(
         name = "nc_read",
         title = "Read Nextcloud file",
-        description = "Read a chunk of a file from Nextcloud (default/max 256 KiB per call). Check total_size and truncated: when truncated is true this is only a partial file, so do NOT overwrite with nc_write using partial content (that would truncate the file). Continue from offset=next_offset and pass the first chunk's etag so paging fails if the file changes. Text chunks are returned as UTF-8 text (trailing split characters are deferred to next_offset); binary chunks as base64. Use the etag from a complete, non-truncated read as if_match for safe nc_write overwrites.",
+        description = "Read a chunk of a file from Nextcloud (default/max 256 KiB per call). Check total_size, truncated, and complete: complete is true only when this response holds the entire file. Do NOT overwrite with nc_write using partial content (that would truncate the file). Only overwrite when complete is true or you have assembled every page from offset 0; continue from offset=next_offset and pass the first chunk's etag so paging fails if the file changes. Text chunks are returned as UTF-8 text (trailing split characters are deferred to next_offset); binary chunks as base64. Use the etag as if_match for safe nc_write overwrites only after a complete read or full assembly.",
         annotations(
             title = "Read Nextcloud file",
             read_only_hint = true,
@@ -183,6 +185,7 @@ impl NextcloudMcp {
             etag: downloaded.etag,
             total_size: downloaded.total_size,
             truncated: downloaded.truncated,
+            complete: read_complete(offset, downloaded.truncated),
             next_offset: downloaded.next_offset,
             offset,
             size,
@@ -282,7 +285,7 @@ impl NextcloudMcp {
 #[tool_handler(
     name = "nextcloud-mcp",
     version = "1.0.0",
-    instructions = "Use nc_list to inspect folders, nc_read to fetch a file with its etag, nc_write to create or safely overwrite files, nc_mkdir to create folders, and nc_delete to remove files. nc_read may return partial chunks (truncated=true): never overwrite a file from partial content; continue with next_offset and pass the first etag for consistent paging. Paths are relative to the configured Nextcloud root; prefer safe etag-based overwrites over if_match=\"*\"."
+    instructions = "Use nc_list to inspect folders, nc_read to fetch a file with its etag, nc_write to create or safely overwrite files, nc_mkdir to create folders, and nc_delete to remove files. nc_read may return partial chunks (truncated=true): never overwrite a file from partial content; only overwrite when complete=true or you have assembled every page from offset 0, and continue with next_offset and the first etag for consistent paging. Paths are relative to the configured Nextcloud root; prefer safe etag-based overwrites over if_match=\"*\"."
 )]
 impl ServerHandler for NextcloudMcp {}
 
@@ -319,6 +322,10 @@ fn validate_if_match(if_match: Option<&str>) -> Result<(), String> {
 
 fn validate_read_etag(etag: Option<&str>) -> Result<(), String> {
     validate_etag_header("etag", etag)
+}
+
+fn read_complete(offset: u64, truncated: bool) -> bool {
+    offset == 0 && !truncated
 }
 
 fn validate_read_limit(limit: usize) -> Result<(), String> {
@@ -377,5 +384,13 @@ mod tests {
         assert!(validate_read_limit(READ_MAX_BYTES).is_ok());
         assert!(validate_read_limit(0).is_err());
         assert!(validate_read_limit(READ_MAX_BYTES + 1).is_err());
+    }
+
+    #[test]
+    fn complete_is_false_for_final_page_at_nonzero_offset() {
+        assert!(read_complete(0, false));
+        assert!(!read_complete(0, true));
+        assert!(!read_complete(10, false));
+        assert!(!read_complete(10, true));
     }
 }

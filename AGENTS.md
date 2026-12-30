@@ -61,8 +61,9 @@ cargo build --release --locked
   tool execution errors (`Err(String)` → `isError: true`), not JSON-RPC errors.
   Validate `if_match` / read `etag` / `content_type` header values and read
   limits before network calls. `ReadOutput` includes `offset`, `total_size`,
-  `truncated`, and `next_offset`; the description warns never to overwrite
-  from a partial read.
+  `truncated`, `complete`, and `next_offset`; `complete` is true only when
+  `offset == 0 && !truncated`, and the description warns never to overwrite
+  from partial content (only when `complete` or fully assembled from offset 0).
 - `src/lib.rs` exposes modules for integration tests; `src/main.rs` runs stdio
   with tracing to stderr only. Never write non-MCP data to stdout.
 
