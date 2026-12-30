@@ -84,11 +84,13 @@ fn modern_discover_and_tools_list() {
     let discover = p.recv_id(1);
     let result = &discover["result"];
     assert_eq!(result["resultType"], "complete");
-    assert!(result["supportedVersions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|v| v == "2026-07-28"));
+    assert!(
+        result["supportedVersions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "2026-07-28")
+    );
     assert!(result["capabilities"].get("tools").is_some());
 
     p.send(json!({
@@ -166,7 +168,10 @@ fn invalid_path_is_tool_execution_error() {
         }
     }));
     let response = p.recv_id(1);
-    assert!(response.get("error").is_none(), "unexpected protocol error: {response}");
+    assert!(
+        response.get("error").is_none(),
+        "unexpected protocol error: {response}"
+    );
     let result = &response["result"];
     assert_eq!(result["isError"], true);
     let text = result["content"][0]["text"].as_str().expect("text content");

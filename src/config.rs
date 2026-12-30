@@ -47,7 +47,11 @@ impl Config {
     }
 
     pub fn dav_base(&self) -> String {
-        format!("{}/remote.php/dav/files/{}/", self.host, encode_path(&self.user))
+        format!(
+            "{}/remote.php/dav/files/{}/",
+            self.host,
+            encode_path(&self.user)
+        )
     }
 }
 
@@ -83,7 +87,10 @@ fn is_loopback(rest: &str) -> bool {
     } else {
         authority.split(':').next().unwrap_or(authority).to_string()
     };
-    matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "[::1]")
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "[::1]"
+    )
 }
 
 #[cfg(test)]

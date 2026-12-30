@@ -141,7 +141,8 @@ impl NextcloudMcp {
         &self,
         Parameters(params): Parameters<ReadParams>,
     ) -> Result<Json<ReadOutput>, String> {
-        let path = normalize_tool_path(&params.path, false).map_err(|e| format!("invalid path: {e}"))?;
+        let path =
+            normalize_tool_path(&params.path, false).map_err(|e| format!("invalid path: {e}"))?;
         let downloaded = self.client.read(&path).await.map_err(|e| e.to_string())?;
         let size = downloaded.bytes.len();
         let (content, encoding) = encode_read_content(&downloaded.bytes);
@@ -170,13 +171,19 @@ impl NextcloudMcp {
         &self,
         Parameters(params): Parameters<WriteParams>,
     ) -> Result<Json<WriteOutput>, String> {
-        let path = normalize_tool_path(&params.path, false).map_err(|e| format!("invalid path: {e}"))?;
+        let path =
+            normalize_tool_path(&params.path, false).map_err(|e| format!("invalid path: {e}"))?;
         let (bytes, content_type) =
             decode_write_content(&params.content, params.content_type.as_deref())
                 .map_err(|e| e.to_string())?;
         let result = self
             .client
-            .write(&path, bytes, content_type.as_deref(), params.if_match.as_deref())
+            .write(
+                &path,
+                bytes,
+                content_type.as_deref(),
+                params.if_match.as_deref(),
+            )
             .await
             .map_err(|e| e.to_string())?;
         Ok(Json(WriteOutput {
@@ -202,7 +209,8 @@ impl NextcloudMcp {
         &self,
         Parameters(params): Parameters<MkdirParams>,
     ) -> Result<Json<PathOkOutput>, String> {
-        let path = normalize_tool_path(&params.path, false).map_err(|e| format!("invalid path: {e}"))?;
+        let path =
+            normalize_tool_path(&params.path, false).map_err(|e| format!("invalid path: {e}"))?;
         self.client.mkdir(&path).await.map_err(|e| e.to_string())?;
         Ok(Json(PathOkOutput { path, ok: true }))
     }
@@ -222,7 +230,8 @@ impl NextcloudMcp {
         &self,
         Parameters(params): Parameters<DeleteParams>,
     ) -> Result<Json<PathOkOutput>, String> {
-        let path = normalize_tool_path(&params.path, false).map_err(|e| format!("invalid path: {e}"))?;
+        let path =
+            normalize_tool_path(&params.path, false).map_err(|e| format!("invalid path: {e}"))?;
         self.client.delete(&path).await.map_err(|e| e.to_string())?;
         Ok(Json(PathOkOutput { path, ok: true }))
     }
