@@ -61,7 +61,10 @@ pub fn decode_write_content(
         .map(|ct| ct.to_ascii_lowercase().contains(";base64"))
         .unwrap_or(false);
     if !is_base64 {
-        return Ok((content.as_bytes().to_vec(), content_type.map(str::to_string)));
+        return Ok((
+            content.as_bytes().to_vec(),
+            content_type.map(str::to_string),
+        ));
     }
     let bytes = STANDARD
         .decode(content)
@@ -299,8 +302,7 @@ impl WebDavClient {
     }
 
     pub async fn list(&self, path: &str) -> anyhow::Result<Vec<Entry>> {
-        let path =
-            normalize_tool_path(path, true).map_err(|e| anyhow!("invalid path: {e}"))?;
+        let path = normalize_tool_path(path, true).map_err(|e| anyhow!("invalid path: {e}"))?;
         let _permit = self.permit().await?;
         let method = reqwest::Method::from_bytes(b"PROPFIND").expect("valid method");
         let response = self
@@ -321,8 +323,7 @@ impl WebDavClient {
     }
 
     pub async fn read(&self, path: &str) -> anyhow::Result<Downloaded> {
-        let path =
-            normalize_tool_path(path, false).map_err(|e| anyhow!("invalid path: {e}"))?;
+        let path = normalize_tool_path(path, false).map_err(|e| anyhow!("invalid path: {e}"))?;
         let _permit = self.permit().await?;
         let mut response = self
             .http
@@ -334,10 +335,10 @@ impl WebDavClient {
         if !response.status().is_success() {
             return Err(status_error(response.status()));
         }
-        if let Some(len) = response.content_length() {
-            if len > READ_MAX_BYTES as u64 {
-                bail!("file exceeds the 5 MiB read limit");
-            }
+        if let Some(len) = response.content_length()
+            && len > READ_MAX_BYTES as u64
+        {
+            bail!("file exceeds the 5 MiB read limit");
         }
         let content_type = header_string(&response, CONTENT_TYPE);
         let etag = header_string(&response, ETAG);
@@ -362,8 +363,7 @@ impl WebDavClient {
         content_type: Option<&str>,
         if_match: Option<&str>,
     ) -> anyhow::Result<WriteResult> {
-        let path =
-            normalize_tool_path(path, false).map_err(|e| anyhow!("invalid path: {e}"))?;
+        let path = normalize_tool_path(path, false).map_err(|e| anyhow!("invalid path: {e}"))?;
         let size = bytes.len();
         if size > WRITE_MAX_BYTES {
             bail!("content exceeds the 50 MiB write limit");
@@ -392,8 +392,7 @@ impl WebDavClient {
     }
 
     pub async fn mkdir(&self, path: &str) -> anyhow::Result<()> {
-        let path =
-            normalize_tool_path(path, false).map_err(|e| anyhow!("invalid path: {e}"))?;
+        let path = normalize_tool_path(path, false).map_err(|e| anyhow!("invalid path: {e}"))?;
         let _permit = self.permit().await?;
         let method = reqwest::Method::from_bytes(b"MKCOL").expect("valid method");
         let response = self
@@ -410,8 +409,7 @@ impl WebDavClient {
     }
 
     pub async fn delete(&self, path: &str) -> anyhow::Result<()> {
-        let path =
-            normalize_tool_path(path, false).map_err(|e| anyhow!("invalid path: {e}"))?;
+        let path = normalize_tool_path(path, false).map_err(|e| anyhow!("invalid path: {e}"))?;
         let _permit = self.permit().await?;
         let response = self
             .http
@@ -428,7 +426,10 @@ impl WebDavClient {
     }
 }
 
-fn header_string(response: &reqwest::Response, name: reqwest::header::HeaderName) -> Option<String> {
+fn header_string(
+    response: &reqwest::Response,
+    name: reqwest::header::HeaderName,
+) -> Option<String> {
     response
         .headers()
         .get(name)
@@ -449,7 +450,10 @@ fn net_error(err: reqwest::Error) -> anyhow::Error {
 
 fn status_error(status: StatusCode) -> anyhow::Error {
     match status.as_u16() {
-        401 | 403 => anyhow!("Nextcloud authentication or permission failed (HTTP {})", status.as_u16()),
+        401 | 403 => anyhow!(
+            "Nextcloud authentication or permission failed (HTTP {})",
+            status.as_u16()
+        ),
         404 => anyhow!("file not found (HTTP 404)"),
         412 => anyhow!("file already exists or etag changed (HTTP 412)"),
         423 => anyhow!("file is locked (HTTP 423)"),
@@ -504,7 +508,8 @@ mod tests {
 
     #[test]
     fn parses_propfind_multistatus() {
-        let entries = parse_multistatus(FIXTURE, "/remote.php/dav/files/alice/", "AI", "AI").unwrap();
+        let entries =
+            parse_multistatus(FIXTURE, "/remote.php/dav/files/alice/", "AI", "AI").unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].path, "AI/My Doc.md");
         assert_eq!(entries[0].name, "My Doc.md");
@@ -512,7 +517,10 @@ mod tests {
         assert_eq!(entries[0].size, Some(12));
         assert_eq!(entries[0].content_type.as_deref(), Some("text/markdown"));
         assert_eq!(entries[0].etag.as_deref(), Some("\"abc\""));
-        assert_eq!(entries[0].last_modified.as_deref(), Some("Wed, 30 Dec 2026 00:00:00 GMT"));
+        assert_eq!(
+            entries[0].last_modified.as_deref(),
+            Some("Wed, 30 Dec 2026 00:00:00 GMT")
+        );
         assert_eq!(entries[1].path, "AI/sub");
         assert_eq!(entries[1].name, "sub");
         assert!(entries[1].is_dir);
@@ -521,7 +529,8 @@ mod tests {
   <d:response><d:href>/remote.php/dav/files/alice/AI/sub/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
   <d:response><d:href>/remote.php/dav/files/alice/AI/sub/child.txt</d:href><d:propstat><d:prop><d:getcontentlength>3</d:getcontentlength></d:prop></d:propstat></d:response>
 </d:multistatus>"#;
-        let sub = parse_multistatus(sub_fixture, "/remote.php/dav/files/alice/", "AI", "AI/sub").unwrap();
+        let sub =
+            parse_multistatus(sub_fixture, "/remote.php/dav/files/alice/", "AI", "AI/sub").unwrap();
         assert_eq!(sub.len(), 1);
         assert_eq!(sub[0].path, "AI/sub/child.txt");
     }
