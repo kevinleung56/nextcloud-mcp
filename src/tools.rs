@@ -1,0 +1,236 @@
+use crate::path::normalize_tool_path;
+use crate::webdav::{Entry, WebDavClient, decode_write_content, encode_read_content};
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::{Json, ServerHandler, tool, tool_handler, tool_router};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ListParams {
+    /// Folder path relative to the configured Nextcloud root. Omit or use an empty string for the root folder.
+    #[serde(default)]
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReadParams {
+    /// File path relative to the configured Nextcloud root.
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct WriteParams {
+    /// File path relative to the configured Nextcloud root.
+    pub path: String,
+    /// UTF-8 text, or base64 text when content_type includes ";base64".
+    pub content: String,
+    /// Optional MIME type. Include ";base64" to decode content as base64 (the suffix is stripped before storing).
+    #[serde(default)]
+    pub content_type: Option<String>,
+    /// Overwrite guard. Omit to create only (fails if the file exists). Pass an etag from nc_read/nc_write
+    /// for a safe overwrite, or "*" to force overwrite an existing file (fails if it does not exist).
+    #[serde(default)]
+    pub if_match: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MkdirParams {
+    /// Folder path to create, relative to the configured Nextcloud root.
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeleteParams {
+    /// File or folder path to delete, relative to the configured Nextcloud root.
+    pub path: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ListOutput {
+    /// Entries directly inside the requested folder, sorted by path, excluding the folder itself.
+    pub entries: Vec<Entry>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ReadOutput {
+    /// Normalized path relative to the configured Nextcloud root.
+    pub path: String,
+    /// MIME type reported by Nextcloud, if any.
+    pub content_type: Option<String>,
+    /// ETag of the file as read; pass this as if_match to nc_write for a safe overwrite.
+    pub etag: Option<String>,
+    /// Decoded file size in bytes.
+    pub size: usize,
+    /// "text" for UTF-8 text content, or "base64" for binary content.
+    pub encoding: String,
+    /// File content encoded according to `encoding`.
+    pub content: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WriteOutput {
+    /// Normalized path relative to the configured Nextcloud root.
+    pub path: String,
+    /// True when a new file was created, false when an existing file was overwritten.
+    pub created: bool,
+    /// Number of bytes written.
+    pub size: usize,
+    /// ETag returned after the write, if any.
+    pub etag: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PathOkOutput {
+    /// Normalized path relative to the configured Nextcloud root.
+    pub path: String,
+    /// Always true when the operation succeeds.
+    pub ok: bool,
+}
+
+#[derive(Clone)]
+pub struct NextcloudMcp {
+    client: Arc<WebDavClient>,
+}
+
+impl NextcloudMcp {
+    pub fn new(client: WebDavClient) -> Self {
+        Self {
+            client: Arc::new(client),
+        }
+    }
+}
+
+#[tool_router]
+impl NextcloudMcp {
+    #[tool(
+        name = "nc_list",
+        description = "List files and folders directly inside a Nextcloud folder. Paths are relative to the configured root; omit path for the root. Returns entries sorted by path, excluding the folder itself.",
+        annotations(
+            title = "List Nextcloud folder",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn nc_list(
+        &self,
+        Parameters(params): Parameters<ListParams>,
+    ) -> Result<Json<ListOutput>, String> {
+        let entries = self
+            .client
+            .list(&params.path)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(Json(ListOutput { entries }))
+    }
+
+    #[tool(
+        name = "nc_read",
+        description = "Read a file from Nextcloud. Text files return UTF-8 text; binary files return base64 with encoding \"base64\". Refuses files larger than 5 MiB. Returns the file's etag for safe nc_write overwrites.",
+        annotations(
+            title = "Read Nextcloud file",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn nc_read(
+        &self,
+        Parameters(params): Parameters<ReadParams>,
+    ) -> Result<Json<ReadOutput>, String> {
+        let path = normalize_tool_path(&params.path, false).map_err(|e| format!("invalid path: {e}"))?;
+        let downloaded = self.client.read(&path).await.map_err(|e| e.to_string())?;
+        let size = downloaded.bytes.len();
+        let (content, encoding) = encode_read_content(&downloaded.bytes);
+        Ok(Json(ReadOutput {
+            path,
+            content_type: downloaded.content_type,
+            etag: downloaded.etag,
+            size,
+            encoding: encoding.to_string(),
+            content,
+        }))
+    }
+
+    #[tool(
+        name = "nc_write",
+        description = "Create or overwrite a Nextcloud file (max 50 MiB). Writes are create-only by default and fail with HTTP 412 if the file exists. To overwrite, pass the current etag as if_match, or \"*\" to force overwrite. Use content_type like \"image/png;base64\" for base64 binary content.",
+        annotations(
+            title = "Write Nextcloud file",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn nc_write(
+        &self,
+        Parameters(params): Parameters<WriteParams>,
+    ) -> Result<Json<WriteOutput>, String> {
+        let path = normalize_tool_path(&params.path, false).map_err(|e| format!("invalid path: {e}"))?;
+        let (bytes, content_type) =
+            decode_write_content(&params.content, params.content_type.as_deref())
+                .map_err(|e| e.to_string())?;
+        let result = self
+            .client
+            .write(&path, bytes, content_type.as_deref(), params.if_match.as_deref())
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(Json(WriteOutput {
+            path,
+            created: result.created,
+            size: result.size,
+            etag: result.etag,
+        }))
+    }
+
+    #[tool(
+        name = "nc_mkdir",
+        description = "Create a folder in Nextcloud. Fails if the folder already exists.",
+        annotations(
+            title = "Create Nextcloud folder",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn nc_mkdir(
+        &self,
+        Parameters(params): Parameters<MkdirParams>,
+    ) -> Result<Json<PathOkOutput>, String> {
+        let path = normalize_tool_path(&params.path, false).map_err(|e| format!("invalid path: {e}"))?;
+        self.client.mkdir(&path).await.map_err(|e| e.to_string())?;
+        Ok(Json(PathOkOutput { path, ok: true }))
+    }
+
+    #[tool(
+        name = "nc_delete",
+        description = "Delete a file or folder in Nextcloud. Nextcloud moves items to the trash bin when enabled; otherwise deletion is permanent.",
+        annotations(
+            title = "Delete Nextcloud file or folder",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn nc_delete(
+        &self,
+        Parameters(params): Parameters<DeleteParams>,
+    ) -> Result<Json<PathOkOutput>, String> {
+        let path = normalize_tool_path(&params.path, false).map_err(|e| format!("invalid path: {e}"))?;
+        self.client.delete(&path).await.map_err(|e| e.to_string())?;
+        Ok(Json(PathOkOutput { path, ok: true }))
+    }
+}
+
+#[tool_handler(
+    name = "nextcloud-mcp",
+    version = "0.1.0",
+    instructions = "Use nc_list to inspect folders, nc_read to fetch a file with its etag, nc_write to create or safely overwrite files, nc_mkdir to create folders, and nc_delete to remove files. Paths are relative to the configured Nextcloud root; prefer safe etag-based overwrites over if_match=\"*\"."
+)]
+impl ServerHandler for NextcloudMcp {}
